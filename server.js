@@ -592,18 +592,14 @@ app.use(compression({
 app.use(express.json());
 
 // Static files with smart cache headers:
-// • HTML: no-cache (always revalidate so users get the latest app)
-// • CSS/JS: 7-day cache with ETag for fast repeat visits
+// • HTML/JS/CSS: revalidate via ETag so deployed client/server contracts never skew
 app.use(express.static(path.join(__dirname, 'public'), {
   maxAge: '7d',
   etag: true,
   lastModified: true,
   setHeaders: (res, filePath) => {
-    if (filePath.endsWith('.html')) {
-      // Prevent stale HTML from blocking JS/CSS cache busting
+    if (filePath.endsWith('.html') || filePath.endsWith('.js') || filePath.endsWith('.css')) {
       res.setHeader('Cache-Control', 'no-cache, must-revalidate');
-    } else if (filePath.endsWith('.js') || filePath.endsWith('.css')) {
-      res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
     }
   }
 }));
@@ -1270,11 +1266,13 @@ app.get('/audio/:roomId', (req, res) => {
     '.mp3': 'audio/mpeg',
     '.webm': 'audio/webm',
     '.m4a': 'audio/mp4',
+    '.mp4': 'audio/mp4',
     '.opus': 'audio/ogg',
     '.ogg': 'audio/ogg',
     '.wav': 'audio/wav',
     '.flac': 'audio/flac',
     '.aac': 'audio/aac',
+    '.wma': 'audio/x-ms-wma',
   };
   const contentType = MIME[ext] || 'audio/mpeg';
 

@@ -69,14 +69,30 @@ async function getCachedAudioBuffer(cacheKey) {
   return null;
 }
 
-async function putCachedAudioBuffer(cacheKey, arrayBuffer) {
-  if (!('caches' in window) || !cacheKey || !arrayBuffer) return;
+async function deleteCachedAudioBuffer(cacheKey) {
+  if (!('caches' in window) || !cacheKey) return;
   try {
     const cache = await caches.open(AUDIO_CACHE_NAME);
-    const resp = new Response(arrayBuffer.slice(0), {
+    await cache.delete(cacheKey);
+  } catch (_) {}
+}
+
+async function putCachedAudioBuffer(cacheKey, arrayBuffer) {
+  if (!('caches' in window) || !cacheKey || !arrayBuffer || arrayBuffer.byteLength === 0) return;
+  // Clone synchronously BEFORE any await — decodeAudioData() detaches the original ArrayBuffer
+  let cloned;
+  try {
+    cloned = arrayBuffer.slice(0);
+  } catch (_) {
+    return;
+  }
+  if (!cloned || cloned.byteLength === 0) return;
+  try {
+    const cache = await caches.open(AUDIO_CACHE_NAME);
+    const resp = new Response(cloned, {
       headers: {
         'Content-Type': 'audio/mpeg',
-        'Content-Length': String(arrayBuffer.byteLength),
+        'Content-Length': String(cloned.byteLength),
         'X-Cached-At': String(Date.now())
       }
     });
@@ -180,6 +196,9 @@ class WebAudioSyncEngine {
   }
 
   async loadTrack(url, trackKey = null, onProgress = null) {
+    if (!url || typeof url !== 'string') {
+      throw new Error('No audio URL available for this track.');
+    }
     this.init();
     const cacheKey = trackKey || url;
 
@@ -229,24 +248,30 @@ class WebAudioSyncEngine {
     if (!persistentBuf && url !== cacheKey) {
       persistentBuf = await getCachedAudioBuffer(url);
     }
-    if (persistentBuf) {
+    if (persistentBuf && persistentBuf.byteLength > 0) {
       console.log(`[CacheStorage HIT] Instant disk load for: ${cacheKey}`);
       if (onProgress) onProgress(100, persistentBuf.byteLength, persistentBuf.byteLength);
-      this.buffer = await new Promise((resolve, reject) => {
-        this.ctx.decodeAudioData(
-          persistentBuf,
-          decoded => resolve(decoded),
-          err => reject(err || new Error('Audio decode error'))
-        );
-      });
-      this.duration = this.buffer.duration;
-      this.bufferCache.set(cacheKey, { buffer: this.buffer, duration: this.duration });
-      if (this.pendingPlay) {
-        const p = this.pendingPlay;
-        this.pendingPlay = null;
-        this.playAt(p.position, p.playAtServerTime, p.clockOffset);
+      try {
+        this.buffer = await new Promise((resolve, reject) => {
+          this.ctx.decodeAudioData(
+            persistentBuf,
+            decoded => resolve(decoded),
+            err => reject(err || new Error('Audio decode error'))
+          );
+        });
+        this.duration = this.buffer.duration;
+        this.bufferCache.set(cacheKey, { buffer: this.buffer, duration: this.duration });
+        if (this.pendingPlay) {
+          const p = this.pendingPlay;
+          this.pendingPlay = null;
+          this.playAt(p.position, p.playAtServerTime, p.clockOffset);
+        }
+        return this.duration;
+      } catch (cacheErr) {
+        console.warn('[CacheStorage] Corrupt or undecodable entry evicted:', cacheKey, cacheErr?.message);
+        await deleteCachedAudioBuffer(cacheKey);
+        if (url !== cacheKey) await deleteCachedAudioBuffer(url);
       }
-      return this.duration;
     }
 
     let res = null;
@@ -264,6 +289,11 @@ class WebAudioSyncEngine {
     if (!res || !res.ok) {
       const statusText = res ? `HTTP ${res.status}` : (lastErr?.message || 'Network error');
       throw new Error(statusText);
+    }
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('text/html') || contentType.includes('application/json')) {
+      throw new Error(`Unexpected response type (${contentType}). Try refreshing the page.`);
     }
 
     const contentLengthHeader = res.headers.get('content-length');
