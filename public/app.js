@@ -634,10 +634,18 @@ function showToast(msg, ms = 2800) {
   toastEl._t = setTimeout(() => toastEl.classList.add('hidden'), ms);
 }
 
-function showErr(el, msg) {
+function showErr(el, msg, durationMs = 5000) {
+  if (!el) return;
+  clearTimeout(el._errTimer);
+  el._errTimer = null;
   el.textContent = msg;
   el.classList.remove('hidden');
-  setTimeout(() => el.classList.add('hidden'), 5000);
+  if (durationMs > 0) {
+    el._errTimer = setTimeout(() => {
+      el.classList.add('hidden');
+      el._errTimer = null;
+    }, durationMs);
+  }
 }
 
 function fmt(s) {
@@ -877,13 +885,18 @@ function connectSocket() {
     if (status === 'done') setTimeout(() => opProgressWrap.classList.add('hidden'), 1200);
   });
 
-  state.socket.on('download-error', ({ message }) => {
+  state.socket.on('download-error', (payload = {}) => {
+    const message = payload.message || 'Unknown download error';
     opProgressWrap.classList.add('hidden');
-    showErr(ytError, '❌ ' + message);
-    showToast('Download failed: ' + message, 4000);
+    showErr(ytError, '❌ ' + message, 15000);
+    showToast('Download failed: ' + message, 8000);
     // Restore prompt for the user to try again
     if (!playerCard.classList.contains('hidden')) return;
-    hostPrompt.classList.remove('hidden');
+    if (state.isHost) {
+      hostPrompt.classList.remove('hidden');
+    } else {
+      guestWaiting.classList.remove('hidden');
+    }
   });
 
   // Track ready — load audio for everyone
@@ -1431,6 +1444,8 @@ inputYtUrl.addEventListener('keydown', e => { if (e.key === 'Enter') submitYtUrl
 async function submitYtUrl() {
   let url = inputYtUrl.value.trim();
   if (!url) { showErr(ytError, 'Please enter a song title or YouTube link.'); return; }
+  clearTimeout(ytError._errTimer);
+  ytError._errTimer = null;
   ytError.classList.add('hidden');
   ytSearchResults?.classList.add('hidden');
 

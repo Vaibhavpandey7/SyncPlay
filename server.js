@@ -5,20 +5,28 @@ const { Server } = require('socket.io');
 const path = require('path');
 const multer = require('multer');
 const fs = require('fs');
-const { Readable } = require('stream');
-const { pipeline } = require('stream/promises');
+const {
+  syncCookiesFromEnv,
+  findCached,
+  downloadAudio,
+  withTempCookiesCopy,
+  parseYtdlpStderr
+} = require('./lib/youtubeDownloader');
 const { execFile, spawn } = require('child_process');
 const compression = require('compression');
 
-process.on('uncaughtException', err => {
-  console.error('[UNCAUGHT EXCEPTION]', err);
-});
-process.on('unhandledRejection', (reason, promise) => {
-  console.error('[UNHANDLED REJECTION]', reason);
-});
-
 const app = express();
 const server = http.createServer(app);
+const backgroundIntervals = [];
+
+function trackInterval(fn, ms) {
+  const timer = setInterval(fn, ms);
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
+  backgroundIntervals.push(timer);
+  return timer;
+}
 const io = new Server(server, {
   cors: { origin: '*' },
   pingTimeout: 20000,   // 20s heartbeat timeout for quick detection of dead sockets on mobile/flaky networks
@@ -241,7 +249,7 @@ function cleanOrphanFiles() {
 }
 
 // Run orphan cleanup every 1 hour (do not wipe active cache on boot)
-setInterval(cleanOrphanFiles, 60 * 60 * 1000);
+trackInterval(cleanOrphanFiles, 60 * 60 * 1000);
 
 const TITLES_CACHE_FILE = path.join(CACHE, 'titles.json');
 const titleCache = new Map();
@@ -362,250 +370,30 @@ async function compressAudioIfLarge(filePath) {
   }
 }
 
-function cachedPath(videoId, ext = 'mp3') {
-  return path.join(CACHE, `${videoId}.${ext}`);
-}
-
-// Find whichever cached file exists (webm/m4a preferred as native formats, mp3 as fallback)
-function findCached(videoId) {
-  for (const ext of ['webm', 'm4a', 'opus', 'mp3', 'ogg', 'wav', 'flac', 'aac']) {
-    const p = cachedPath(videoId, ext);
-    if (fs.existsSync(p)) return p;
-  }
-  if (fs.existsSync(CACHE)) {
-    try {
-      const files = fs.readdirSync(CACHE);
-      const match = files.find(f => f.startsWith(`${videoId}.`));
-      if (match) return path.join(CACHE, match);
-    } catch (_) { }
-  }
-  return null;
-}
-
 const COOKIES_FILE = path.join(__dirname, 'cookies.txt');
 
-// Sync cookies from environment variable if provided (useful for Render/Railway/Docker deployments)
-if (process.env.YOUTUBE_COOKIES && process.env.YOUTUBE_COOKIES.trim()) {
-  try {
-    const rawVal = process.env.YOUTUBE_COOKIES.trim();
-    const cookieData = rawVal.startsWith('ey') || (rawVal.length > 50 && !rawVal.includes('\n') && rawVal.includes('='))
-      ? Buffer.from(rawVal, 'base64').toString('utf-8')
-      : rawVal;
-    fs.writeFileSync(COOKIES_FILE, cookieData, 'utf-8');
-    console.log('[Cookies] Successfully synced YouTube cookies from YOUTUBE_COOKIES environment variable.');
-  } catch (e) {
-    console.warn('[Cookies] Failed to write YOUTUBE_COOKIES to cookies.txt:', e.message);
-  }
+function defaultSyncCookiesFromEnv(rawValue = process.env.YOUTUBE_COOKIES) {
+  return syncCookiesFromEnv(rawValue, COOKIES_FILE, console);
 }
 
-// High-res direct converter pipeline for YouTube tracks (Bypasses bot-checks and datacenter blocks)
-async function downloadViaConverterAPI(videoId, roomId) {
-  console.log(`[Converter API] Starting fallback conversion for ${videoId}`);
-  io.to(roomId).emit('download-progress', { percent: 15, status: 'connecting' });
-
-  const headers = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-    'Accept': 'application/json, text/plain, */*'
-  };
-
-  const startRes = await fetch(`https://loader.to/ajax/download.php?format=mp3&url=https://www.youtube.com/watch?v=${videoId}`, {
-    headers,
-    signal: AbortSignal.timeout(15000)
-  });
-  if (!startRes.ok) throw new Error(`Converter service returned HTTP ${startRes.status}`);
-
-  const startData = await startRes.json();
-  if (!startData.success || !startData.progress_url) throw new Error('Converter service could not initiate stream');
-
-  const progressUrl = startData.progress_url;
-  let downloadUrl = null;
-  const title = startData.title || startData.info?.title || videoId;
-
-  // Poll for completion (up to 20 attempts, 1.5s interval = max ~30s)
-  for (let i = 0; i < 20; i++) {
-    await new Promise(r => setTimeout(r, 1500));
-    io.to(roomId).emit('download-progress', {
-      percent: Math.min(25 + i * 2, 85),
-      status: 'converting'
-    });
-
-    const pRes = await fetch(progressUrl, { headers, signal: AbortSignal.timeout(8000) }).catch(() => null);
-    if (!pRes || !pRes.ok) continue;
-
-    const pData = await pRes.json().catch(() => null);
-    if (pData && (pData.success === 1 || pData.success === true || pData.download_url) && pData.download_url) {
-      downloadUrl = pData.download_url;
-      break;
-    }
-  }
-
-  if (!downloadUrl) throw new Error('Converter timed out waiting for audio conversion');
-
-  console.log(`[Converter API] Downloading audio stream for ${videoId}...`);
-  io.to(roomId).emit('download-progress', { percent: 90, status: 'downloading' });
-
-  const audioRes = await fetch(downloadUrl, { headers, signal: AbortSignal.timeout(60000) });
-  if (!audioRes.ok) throw new Error(`Audio download failed with HTTP ${audioRes.status}`);
-
-  const outPath = path.join(CACHE, `${videoId}.mp3`);
-  const fileStream = fs.createWriteStream(outPath);
-
-  // Pipe web stream to file stream with proper backpressure and error handling
-  await pipeline(Readable.fromWeb(audioRes.body), fileStream);
-
-  io.to(roomId).emit('download-progress', { percent: 100, status: 'done' });
-  console.log(`[Converter API] Successfully saved ${videoId}.mp3 (${fs.statSync(outPath).size} bytes)`);
-  return { filePath: outPath, title };
+function defaultFindCached(videoId) {
+  return findCached(videoId, CACHE);
 }
 
-// Download audio via yt-dlp with multi-client & cloud converter fallback pipeline
-async function downloadAudio(videoId, roomId) {
-  const browserCookies = process.env.YTDLP_COOKIES_BROWSER;
-  const hasCookiesFile = fs.existsSync(COOKIES_FILE);
-
-  // Streamlined 2-step high-speed waterfall (drops hanging 7-attempt cascade)
-  const attempts = [
-    { client: 'android,ios', useCookies: hasCookiesFile, fromBrowser: browserCookies },
-    { client: 'mweb,web', useCookies: false, fromBrowser: false }
-  ];
-
-  let lastError = null;
-
-  for (let i = 0; i < attempts.length; i++) {
-    const { client, useCookies, fromBrowser } = attempts[i];
-    try {
-      console.log(`[yt-dlp] Attempt ${i + 1}/${attempts.length} for ${videoId} (client: ${client}, cookies: ${!!useCookies})`);
-      return await executeYtdlp(videoId, roomId, client, useCookies, fromBrowser);
-    } catch (err) {
-      console.warn(`[yt-dlp] Attempt ${i + 1} failed for ${videoId}: ${err.message}`);
-      lastError = err;
-    }
-  }
-
-  // Fast-fail fallback to Cloud Converter API
-  console.log(`[downloadAudio] yt-dlp attempts failed for ${videoId}. Engaging Cloud Converter API...`);
-  try {
-    return await downloadViaConverterAPI(videoId, roomId);
-  } catch (converterErr) {
-    console.error(`[downloadAudio] Cloud Converter fallback failed: ${converterErr.message}`);
-    throw new Error(converterErr.message || (lastError ? lastError.message : 'Failed to download YouTube audio.'));
-  }
-}
-
-function executeYtdlp(videoId, roomId, client, useCookies, fromBrowser) {
-  return new Promise((resolve, reject) => {
-    const outTemplate = path.join(CACHE, `${videoId}.%(ext)s`);
-    const args = [
-      '--no-playlist',
-      '--force-overwrites',
-      '--no-continue',
-      '--no-check-certificates',
-      '--prefer-free-formats',
-      '--concurrent-fragments', '5', // 5-thread parallel chunk download
-      '--socket-timeout', '8',        // 8s timeout against stalls
-      '--retries', '1',
-      '--buffer-size', '64K',
-      '--http-chunk-size', '10M',
-      '--js-runtimes', `node:${process.execPath || '/usr/bin/node'}`
-    ];
-
-    if (client && client !== 'default') {
-      args.push('--extractor-args', `youtube:player_client=${client}`);
-    }
-
-    if (fromBrowser) {
-      args.push('--cookies-from-browser', fromBrowser);
-    } else if (useCookies && fs.existsSync(COOKIES_FILE)) {
-      args.push('--cookies', COOKIES_FILE);
-    }
-
-    if (fs.existsSync(FFMPEG_BIN)) {
-      args.push('--ffmpeg-location', FFMPEG_BIN);
-    }
-
-    args.push(
-      '-f', 'ba[abr<=128]/ba[ext=m4a]/ba/b', // Prioritize 96k-128k Opus/M4A: reduces payload by 75% for slow networks while preserving studio audio fidelity
-      '--output', outTemplate,
-      '--newline',
-      '--no-simulate',
-      '--print', 'before_dl:title',
-      '--',
-      `https://www.youtube.com/watch?v=${videoId}`
-    );
-
-    const proc = spawn('yt-dlp', args);
-    let title = videoId;
-    let titleCaptured = false;
-    let lastStderr = '';
-
-    // Hard kill if stalled longer than 12 seconds
-    const killTimer = setTimeout(() => {
-      try { proc.kill('SIGKILL'); } catch (_) {}
-      reject(new Error('yt-dlp download timed out after 12s'));
-    }, 12000);
-
-    proc.stdout.on('data', chunk => {
-      const lines = chunk.toString().split('\n').filter(Boolean);
-      lines.forEach(line => {
-        if (!titleCaptured && !line.startsWith('[')) {
-          title = line.trim();
-          titleCaptured = true;
-          return;
-        }
-
-        const pctMatch = line.match(/\[download\]\s+([\d.]+)%/);
-        if (pctMatch) {
-          const percent = parseFloat(pctMatch[1]);
-          io.to(roomId).emit('download-progress', {
-            percent: Math.round(percent * 0.85),
-            status: 'downloading'
-          });
-        }
-
-        if (line.includes('[ExtractAudio]') || line.includes('Destination:')) {
-          io.to(roomId).emit('download-progress', { percent: 90, status: 'converting' });
-        }
-      });
-    });
-
-    proc.stderr.on('data', chunk => {
-      const line = chunk.toString();
-      if (line.includes('ERROR')) {
-        console.error(`[yt-dlp Error] ${line.trim()}`);
-        lastStderr = line.replace(/ERROR:\s*/i, '').trim();
+function defaultDownloadAudio(videoId, roomId) {
+  return downloadAudio(videoId, roomId, {
+    io,
+    cacheDir: CACHE,
+    cookiesFile: COOKIES_FILE,
+    fromBrowser: process.env.YTDLP_COOKIES_BROWSER || false,
+    ffmpegBin: fs.existsSync(FFMPEG_BIN) ? FFMPEG_BIN : null,
+    nodePath: process.execPath,
+    onTitle: (vid, title) => {
+      if (title && title !== vid) {
+        titleCache.set(vid, title);
+        saveTitleCache();
       }
-    });
-
-    proc.on('close', async code => {
-      clearTimeout(killTimer);
-      if (code !== 0) {
-        return reject(new Error(lastStderr || `yt-dlp exited with code ${code}`));
-      }
-
-      let found = null;
-      for (let i = 0; i < 5; i++) {
-        found = findCached(videoId);
-        if (found) break;
-        await new Promise(r => setTimeout(r, 100));
-      }
-
-      if (found) {
-        if (title && title !== videoId) {
-          titleCache.set(videoId, title);
-          saveTitleCache();
-        }
-        io.to(roomId).emit('download-progress', { percent: 100, status: 'done' });
-        resolve({ filePath: found, title });
-      } else {
-        reject(new Error('Output file not found after download'));
-      }
-    });
-
-    proc.on('error', err => {
-      clearTimeout(killTimer);
-      if (err.code === 'ENOENT') reject(new Error('yt-dlp not found. Please install it.'));
-      else reject(err);
-    });
+    }
   });
 }
 
@@ -664,7 +452,7 @@ function rateLimit(maxRequests, windowMs) {
   };
 }
 // Prune stale rate-limit entries every 5 minutes to prevent memory leak
-setInterval(() => {
+trackInterval(() => {
   const now = Date.now();
   for (const [ip, entry] of rateLimitMap.entries()) {
     if (now - entry.windowStart > 60000) rateLimitMap.delete(ip);
@@ -717,22 +505,34 @@ app.get('/api/search', rateLimit(20, 60000), async (req, res) => {
       '--flat-playlist',
       '--no-check-certificates',
       '--socket-timeout', '6',
-      '--print', '%(id)s\t%(title)s\t%(duration_string)s',
-      '--',
-      `ytsearch4:${query}`
+      '--print', '%(id)s\t%(title)s\t%(duration_string)s'
     ];
+    if (process.execPath) {
+      args.push('--js-runtimes', `node:${process.execPath}`);
+    }
+    args.push('--', `ytsearch4:${query}`);
 
     const proc = spawn('yt-dlp', args);
     let output = '';
+    let stderrOutput = '';
+    let timedOut = false;
 
     const killTimer = setTimeout(() => {
+      timedOut = true;
       try { proc.kill('SIGKILL'); } catch (_) {}
     }, 7000);
 
     proc.stdout.on('data', chunk => { output += chunk.toString(); });
+    proc.stderr.on('data', chunk => { stderrOutput += chunk.toString(); });
 
-    proc.on('close', () => {
+    proc.on('close', code => {
       clearTimeout(killTimer);
+      if (code !== 0 || timedOut) {
+        const parsed = parseYtdlpStderr(stderrOutput);
+        const detail = parsed.summary || stderrOutput.trim() || (timedOut ? 'timed out' : `exit code ${code}`);
+        console.warn(`[Search] yt-dlp search failed for "${query}" (code=${code}): ${detail}`);
+      }
+
       const lines = output.split('\n').filter(Boolean);
       const results = [];
 
@@ -763,15 +563,17 @@ app.get('/api/search', rateLimit(20, 60000), async (req, res) => {
         searchCache.set(cacheKey, { results, cachedAt: Date.now() });
       }
 
-      res.json({ results });
+      if (!res.headersSent) res.json({ results });
     });
 
-    proc.on('error', () => {
+    proc.on('error', err => {
       clearTimeout(killTimer);
-      res.json({ results: [] });
+      console.error(`[Search] yt-dlp spawn error for "${query}": ${err.message}`);
+      if (!res.headersSent) res.json({ results: [] });
     });
-  } catch (_) {
-    res.json({ results: [] });
+  } catch (err) {
+    console.error(`[Search] Unexpected error for "${query}":`, err.message);
+    if (!res.headersSent) res.json({ results: [] });
   }
 });
 
@@ -794,7 +596,8 @@ async function getVideoTitle(videoId) {
     }
   } catch (_) {}
 
-  return new Promise(resolve => {
+  const cookiesArgFile = fs.existsSync(COOKIES_FILE) ? COOKIES_FILE : null;
+  return withTempCookiesCopy(cookiesArgFile, tempCookiesPath => new Promise(resolve => {
     const execArgs = [
       '--no-playlist',
       '--no-check-certificates',
@@ -803,15 +606,24 @@ async function getVideoTitle(videoId) {
       '--no-download',
       '--get-title'
     ];
-    if (fs.existsSync(COOKIES_FILE)) {
-      execArgs.push('--cookies', COOKIES_FILE);
+    if (process.execPath) {
+      execArgs.push('--js-runtimes', `node:${process.execPath}`);
+    }
+    if (tempCookiesPath) {
+      execArgs.push('--cookies', tempCookiesPath);
     }
     if (fs.existsSync(FFMPEG_BIN)) {
       execArgs.push('--ffmpeg-location', FFMPEG_BIN);
     }
     execArgs.push('--', `https://www.youtube.com/watch?v=${videoId}`);
 
-    execFile('yt-dlp', execArgs, { timeout: 4500 }, (err, stdout) => {
+    execFile('yt-dlp', execArgs, { timeout: 4500 }, (err, stdout, stderr) => {
+      if (err && stderr) {
+        const parsed = parseYtdlpStderr(stderr);
+        if (parsed.summary) {
+          console.warn(`[getVideoTitle] yt-dlp failed for ${videoId}: ${parsed.summary}`);
+        }
+      }
       const title = (stdout || '').trim();
       const resolved = title || videoId;
       if (title) {
@@ -820,7 +632,28 @@ async function getVideoTitle(videoId) {
       }
       resolve(resolved);
     });
-  });
+  }));
+}
+
+const DEFAULT_DOWNLOADER = {
+  downloadAudio: defaultDownloadAudio,
+  findCached: defaultFindCached,
+  getVideoTitle,
+  syncCookiesFromEnv: defaultSyncCookiesFromEnv
+};
+
+app.locals.downloader = { ...DEFAULT_DOWNLOADER };
+
+function setDownloaderOverrides(overrides = null) {
+  if (!overrides) {
+    app.locals.downloader = { ...DEFAULT_DOWNLOADER };
+    return app.locals.downloader;
+  }
+  app.locals.downloader = {
+    ...DEFAULT_DOWNLOADER,
+    ...overrides
+  };
+  return app.locals.downloader;
 }
 
 const ROOM_ID_VALIDATOR = /^[A-Z0-9]{4,10}$/;
@@ -849,34 +682,48 @@ app.post('/download/:roomId', async (req, res) => {
   // Respond immediately — progress comes via socket
   res.json({ success: true, videoId, thumbnail });
 
-  // Cache hit — serve instantly
-  const cachedFile = findCached(videoId);
-  if (cachedFile) {
-    console.log(`[Cache HIT] ${videoId} → ${cachedFile}`);
-    io.to(roomId).emit('download-progress', { percent: 100, status: 'done' });
-    const trackName = await getVideoTitle(videoId);
-    notifyTrackAdded(roomId, room, trackName, cachedFile, userName, thumbnail);
-    return;
-  }
-
-  // Cache miss — download
-  console.log(`[Cache MISS] Downloading ${videoId} for room ${roomId}`);
-  room.downloading = true;
-  io.to(roomId).emit('download-start', { videoId, thumbnail });
+  const downloader = app.locals.downloader || DEFAULT_DOWNLOADER;
 
   try {
-    const { filePath, title } = await downloadAudio(videoId, roomId);
+    // Cache hit — serve instantly
+    const cachedFile = downloader.findCached(videoId);
+    if (cachedFile) {
+      console.log(`[Cache HIT] ${videoId} → ${cachedFile}`);
+      io.to(roomId).emit('download-progress', { percent: 100, status: 'done' });
+      let resolvedTitle = null;
+      try {
+        resolvedTitle = await downloader.getVideoTitle(videoId);
+      } catch (titleErr) {
+        console.warn(`[Cache HIT] Title lookup failed for ${videoId}: ${titleErr.message}`);
+      }
+      const trackName = (typeof resolvedTitle === 'string' && resolvedTitle.trim()) ? resolvedTitle : videoId;
+      notifyTrackAdded(roomId, room, trackName, cachedFile, userName, thumbnail);
+      return;
+    }
+
+    // Cache miss — download
+    console.log(`[Cache MISS] Downloading ${videoId} for room ${roomId}`);
+    room.downloading = true;
+    io.to(roomId).emit('download-start', { videoId, thumbnail });
+
+    const { filePath, title } = await downloader.downloadAudio(videoId, roomId);
     const finalPath = await compressAudioIfLarge(filePath);
 
     // Fetch clean title if yt-dlp didn't provide one
-    let trackName = title !== videoId ? title : videoId;
+    const trackName = (typeof title === 'string' && title.trim() && title !== videoId) ? title : videoId;
     notifyTrackAdded(roomId, room, trackName, finalPath, userName, thumbnail);
     room.downloading = false;
     console.log(`[Room ${roomId}] Track loaded: ${trackName}`);
   } catch (err) {
     room.downloading = false;
-    console.error(`[Room ${roomId}] Download error:`, err.message);
-    io.to(roomId).emit('download-error', { message: err.message });
+    console.error(`[Room ${roomId}] Download error [${err.code || 'ERROR'}]: ${err.message}`);
+    io.to(roomId).emit('download-error', {
+      message: err.message,
+      code: err.code || 'DOWNLOAD_FAILED',
+      ytdlpError: err.ytdlpError || null,
+      fallbackError: err.fallbackError || null,
+      videoId
+    });
   }
 });
 
@@ -997,8 +844,12 @@ app.get('/audio/:roomId', (req, res) => {
     if (room.trackName) {
       const vid = extractVideoId(room.trackName) || extractVideoId(room.audioFile || '');
       if (vid) {
-        const cached = findCached(vid);
-        if (cached) filePath = cached;
+        try {
+          const cached = (app.locals.downloader?.findCached || defaultFindCached)(vid);
+          if (cached) filePath = cached;
+        } catch (err) {
+          console.warn(`[Audio 404] Cache lookup failed for ${vid}: ${err.message}`);
+        }
       }
     }
   }
@@ -1640,7 +1491,7 @@ io.on('connection', socket => {
 });
 
 // ─── Continuous Room Sync Pulse (2.5-second fallback heartbeat) ───────────────
-setInterval(() => {
+trackInterval(() => {
   const now = Date.now();
   rooms.forEach(room => {
     // If room is playing, has users, and host is not actively sending fresh pulses
@@ -1672,7 +1523,7 @@ setInterval(() => {
 }, 2500);
 
 // ─── Fix 1b: Periodic Stale Room Reaper (30-second GC sweep) ─────────────────
-setInterval(() => {
+trackInterval(() => {
   const now = Date.now();
   const EMPTY_ROOM_MAX_AGE = 5 * 60 * 1000; // 5 minutes for empty rooms with no content
 
@@ -1744,32 +1595,103 @@ server.timeout = 300000; // 5 minutes
 server.keepAliveTimeout = 65000;
 server.headersTimeout = 66000;
 
-server.listen(PORT, '0.0.0.0', () => {
-  const os = require('os');
-  const interfaces = os.networkInterfaces();
-  const addresses = [];
-  for (const name of Object.keys(interfaces)) {
-    for (const iface of interfaces[name]) {
-      if (iface.family === 'IPv4' && !iface.internal) {
-        addresses.push(iface.address);
+function startServer(port = PORT, host = '0.0.0.0') {
+  defaultSyncCookiesFromEnv();
+  return new Promise((resolve, reject) => {
+    const onError = err => {
+      server.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      const os = require('os');
+      const interfaces = os.networkInterfaces();
+      const addresses = [];
+      for (const name of Object.keys(interfaces)) {
+        for (const iface of interfaces[name]) {
+          if (iface.family === 'IPv4' && !iface.internal) {
+            addresses.push(iface.address);
+          }
+        }
+      }
+      const addr = server.address();
+      const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+      console.log(`\n🎵 SyncPlay running at:`);
+      console.log(`   ➜ Local:   http://localhost:${actualPort}`);
+      addresses.forEach(ip => {
+        console.log(`   ➜ Network (Phone/Wi-Fi): http://${ip}:${actualPort}`);
+      });
+      console.log(`   ➜ Healthcheck: http://localhost:${actualPort}/health\n`);
+      resolve(server);
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, host);
+  });
+}
+
+async function shutdown() {
+  for (const timer of backgroundIntervals) {
+    clearInterval(timer);
+  }
+  backgroundIntervals.length = 0;
+
+  for (const room of rooms.values()) {
+    for (const u of room.users.values()) {
+      if (u.disconnectTimer) {
+        clearTimeout(u.disconnectTimer);
+        u.disconnectTimer = null;
       }
     }
   }
-  console.log(`\n🎵 SyncPlay running at:`);
-  console.log(`   ➜ Local:   http://localhost:${PORT}`);
-  addresses.forEach(ip => {
-    console.log(`   ➜ Network (Phone/Wi-Fi): http://${ip}:${PORT}`);
-  });
-  console.log(`   ➜ Healthcheck: http://localhost:${PORT}/health\n`);
-});
 
-// Graceful container termination for Railway / Docker
-process.on('SIGTERM', () => {
-  console.log('[SyncPlay] SIGTERM received. Closing HTTP server gracefully...');
-  server.close(() => process.exit(0));
-});
-process.on('SIGINT', () => {
-  console.log('[SyncPlay] SIGINT received. Closing HTTP server gracefully...');
-  server.close(() => process.exit(0));
-});
+  if (typeof server.closeAllConnections === 'function') {
+    try { server.closeAllConnections(); } catch (_) {}
+  }
+
+  await new Promise(resolve => {
+    try {
+      io.close(() => resolve());
+    } catch (_) {
+      resolve();
+    }
+  });
+
+  if (server.listening) {
+    await new Promise(resolve => {
+      server.close(() => resolve());
+    });
+  }
+}
+
+if (require.main === module) {
+  process.on('uncaughtException', err => {
+    console.error('[UNCAUGHT EXCEPTION]', err);
+  });
+  process.on('unhandledRejection', reason => {
+    console.error('[UNHANDLED REJECTION]', reason);
+  });
+
+  const handleSignal = signal => {
+    console.log(`[SyncPlay] ${signal} received. Closing HTTP server gracefully...`);
+    shutdown().then(() => process.exit(0));
+  };
+  process.on('SIGTERM', () => handleSignal('SIGTERM'));
+  process.on('SIGINT', () => handleSignal('SIGINT'));
+
+  startServer().catch(err => {
+    console.error('[SyncPlay] Failed to start server:', err);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  app,
+  server,
+  io,
+  rooms,
+  startServer,
+  setDownloaderOverrides,
+  shutdown
+};
 
