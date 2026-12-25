@@ -178,7 +178,7 @@ describe('HTTP download & audio routes (server.js)', () => {
 
     const res = await fetch(`${baseUrl}/download/${roomId}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-user-token': 'tok-host' },
       body: JSON.stringify({
         url: `https://www.youtube.com/watch?v=${videoId}`,
         userName: 'Host'
@@ -229,7 +229,7 @@ describe('HTTP download & audio routes (server.js)', () => {
 
     const res = await fetch(`${baseUrl}/download/${roomId}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-user-token': 'tok-host' },
       body: JSON.stringify({ url: videoId, userName: 'Host' })
     });
 
@@ -257,7 +257,7 @@ describe('HTTP download & audio routes (server.js)', () => {
 
     const conflictRes = await fetch(`${baseUrl}/download/${busyRoomId}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-user-token': 'tok-host' },
       body: JSON.stringify({ url: 'dQw4w9WgXcQ' })
     });
     assert.equal(conflictRes.status, 409);
@@ -271,7 +271,7 @@ describe('HTTP download & audio routes (server.js)', () => {
     for (const badUrl of ['', 'not-a-youtube-url', 'https://www.youtube.com/watch?v=short', 'https://www.youtube.com/channel/UC123']) {
       const badRes = await fetch(`${baseUrl}/download/${idleRoomId}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'x-user-token': 'tok-host' },
         body: JSON.stringify({ url: badUrl })
       });
       assert.equal(badRes.status, 400);

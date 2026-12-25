@@ -24,6 +24,7 @@ const state = {
   roomId: null,
   isHost: false,
   clockOffset: 0,
+  clockSynced: false,
   audioOffsetMs: parseInt(localStorage.getItem('syncplay_audio_offset') || '0', 10),    // user-set device speaker latency compensation (ms)
   volume: parseFloat(localStorage.getItem('syncplay_volume') || '1.0'),
   isMuted: false,
@@ -830,7 +831,22 @@ function setPlayingVisuals(playing) {
 
 // ─── NTP Clock Sync ───────────────────────────────────────────────────────────
 
+let clockSyncPromise = null;
+
+function ensureClockSynced() {
+  if (state.clockSynced) return Promise.resolve();
+  return clockSyncPromise || syncClock();
+}
+
 async function syncClock() {
+  if (clockSyncPromise) return clockSyncPromise;
+  clockSyncPromise = _runSyncClock().finally(() => {
+    clockSyncPromise = null;
+  });
+  return clockSyncPromise;
+}
+
+async function _runSyncClock() {
   if (!state.isHost && syncLabel.textContent === 'Sync error') {
     setSyncStatus('syncing');
   }
@@ -898,6 +914,7 @@ async function syncClock() {
     const bestCandidates = samples.slice(0, Math.min(3, samples.length));
     bestCandidates.sort((a, b) => a.offset - b.offset);
     state.clockOffset = bestCandidates[Math.floor(bestCandidates.length / 2)].offset;
+    state.clockSynced = true;
     if (!state.isHost) {
       setSyncStatus('synced');
     }
@@ -1214,9 +1231,16 @@ function connectSocket() {
 
       if (activeType === 'youtube_iframe') {
         const dur = activeEngine.duration || 0;
+        const nowLocal = Date.now();
+        if (activeEngine.isBuffering || (activeEngine.lastSeekIssuedAt > 0 && (nowLocal - activeEngine.lastSeekIssuedAt) < 1200)) {
+          setSyncStatus('syncing');
+          return;
+        }
         if (!activeEngine.isPlaying) {
-          if (dur === 0 || targetPos < dur) {
-            activeEngine.playAt(targetPos, Date.now() + state.clockOffset + 50, state.clockOffset);
+          // Avoid spamming playAt while waiting on a pending start or mobile autoplay tap
+          const recentlyRequested = activeEngine.playRequested && (nowLocal - activeEngine.lastPlayRequestAt) < 2500;
+          if (!recentlyRequested && !state.iframeUnlockMode && (dur === 0 || targetPos < dur)) {
+            activeEngine.playAt(targetPos, nowLocal + state.clockOffset + 50, state.clockOffset);
             setPlayingVisuals(true);
             state.roomIsPlaying = true;
           }
@@ -1231,7 +1255,7 @@ function connectSocket() {
           state.offsetHistory.reduce((a, b) => a + b, 0) / state.offsetHistory.length
         );
 
-        const res = activeEngine.handleDrift(smoothedDriftMs, targetPos, Date.now());
+        const res = activeEngine.handleDrift(smoothedDriftMs, targetPos, nowLocal);
         if (res.action === 'deadband') {
           setSyncStatus('synced', smoothedDriftMs);
         } else if (res.action === 'seek') {
@@ -1239,6 +1263,7 @@ function connectSocket() {
           setSyncStatus('syncing', smoothedDriftMs);
           console.log(`[IFrame Sync] SEEK drift=${smoothedDriftMs}ms → ${res.targetPos.toFixed(2)}s`);
         } else if (res.action === 'rate_nudge') {
+          state.offsetHistory = [];
           setSyncStatus('syncing', smoothedDriftMs);
           console.log(`[IFrame Sync] RATE ${res.rate}x drift=${smoothedDriftMs}ms (${res.resetMs}ms)`);
         } else {
@@ -1529,7 +1554,7 @@ function startProgressLoop() {
     }
     displayCurrent.textContent = fmt(curTime);
 
-    const activePlaying = Boolean(controller.activeEngine.isPlaying);
+    const activePlaying = Boolean(controller.activeEngine.isPlaying) && !controller.activeEngine.isBuffering;
     const activeHwLatency = (controller.activeType === 'upload' && typeof controller.activeEngine.getHardwareLatency === 'function')
       ? controller.activeEngine.getHardwareLatency()
       : 0;
@@ -1844,11 +1869,13 @@ async function submitYtUrl() {
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json'
+        'Content-Type': 'application/json',
+        'x-user-token': getUserToken()
       },
       body: JSON.stringify({
         url,
-        userName: state.myName || 'Host'
+        userName: state.myName || 'Host',
+        userToken: getUserToken()
       })
     });
 
@@ -2208,8 +2235,8 @@ btnRecreateRoom?.addEventListener('click', async () => {
   const name = sanitizeUserName(state.myName || inputCreateName.value, 'Host');
   if (!state.socket || !state.socket.connected) {
     connectSocket();
-    if (!state.clockOffset) await syncClock();
   }
+  await ensureClockSynced();
   state.myName = name;
   state.socket.emit('create-room', { userName: name, userToken: getUserToken() }, async res => {
     if (res.error) { showErr(landingError, res.error); return; }
@@ -2220,11 +2247,15 @@ btnRecreateRoom?.addEventListener('click', async () => {
       try {
         await fetch(`/room/${res.room.id}/youtube`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'x-user-token': getUserToken()
+          },
           body: JSON.stringify({
             url: track.videoId,
             title: track.trackName,
-            userName: name
+            userName: name,
+            userToken: getUserToken()
           })
         });
       } catch (_) {}
@@ -2239,8 +2270,8 @@ btnCreate.addEventListener('click', async () => {
   inputCreateName.value = name;
   if (!state.socket || !state.socket.connected) {
     connectSocket();
-    if (!state.clockOffset) await syncClock();
   }
+  await ensureClockSynced();
   state.myName = name;
   state.socket.emit('create-room', { userName: name, userToken: getUserToken() }, res => {
     if (res.error) { showErr(landingError, res.error); return; }
@@ -2256,8 +2287,8 @@ btnJoin.addEventListener('click', async () => {
   if (!code) { showErr(landingError, 'Please enter a room code.'); return; }
   if (!state.socket || !state.socket.connected) {
     connectSocket();
-    if (!state.clockOffset) await syncClock();
   }
+  await ensureClockSynced();
   state.myName = name;
   state.socket.emit('join-room', { roomId: code, userName: name, userToken: getUserToken() }, res => {
     if (res.error) { showErr(landingError, res.error); return; }
@@ -2346,13 +2377,14 @@ function enterRoom(roomData, isHost) {
         return;
       }
 
-      loadYouTubeTrack(videoId, roomData.trackName, 0, () => {
+      const initialCuePos = wasPlaying ? Math.max(0, snapshotPos) : Math.max(0, snapshotPos || 0);
+      loadYouTubeTrack(videoId, roomData.trackName, initialCuePos, () => {
         if (wasPlaying) {
           const decodeElapsedSec = (Date.now() + state.clockOffset - joinedAt) / 1000;
           const livePos = Math.max(0, snapshotPos + decodeElapsedSec);
           schedulePlay(livePos, Date.now() + state.clockOffset + 250);
         }
-      }, trackThumb, trackKey, wasPlaying);
+      }, trackThumb, trackKey, false);
       return;
     }
 

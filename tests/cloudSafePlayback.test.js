@@ -2,6 +2,7 @@
 
 const { describe, it, before, after, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -152,7 +153,7 @@ describe('Cloud-safe YouTube IFrame playback (server.js)', () => {
 
     const res = await fetch(`${baseUrl}/room/${roomId}/youtube`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-user-token': 'tok-host' },
       body: JSON.stringify({
         url: `https://www.youtube.com/watch?v=${videoId}`,
         userName: 'Host'
@@ -174,6 +175,8 @@ describe('Cloud-safe YouTube IFrame playback (server.js)', () => {
     assert.equal(loaded.payload.audioUrl, null);
     assert.equal(loaded.payload.playlist.length, 1);
     assert.equal('audioFile' in loaded.payload.playlist[0], false);
+    // Fix #5: serverTimeAtUpdate must align with playAt (not 1s early)
+    assert.equal(rooms.get(roomId).serverTimeAtUpdate, loaded.payload.playAt);
 
     // GET /audio/:roomId returns 404 for youtube_iframe tracks
     const audioRes = await fetch(`${baseUrl}/audio/${roomId}?idx=0`);
@@ -194,7 +197,7 @@ describe('Cloud-safe YouTube IFrame playback (server.js)', () => {
 
     const res = await fetch(`${baseUrl}/download/${roomId}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-user-token': 'tok-host' },
       body: JSON.stringify({ url: videoId, userName: 'Host' })
     });
 
@@ -203,6 +206,104 @@ describe('Cloud-safe YouTube IFrame playback (server.js)', () => {
     assert.equal(body.mode, 'youtube_iframe');
     assert.equal(body.sourceType, 'youtube_iframe');
     assert.equal(body.videoId, videoId);
+  });
+
+  it('rejects non-members with 403 on track/upload endpoints, validates Range with 416, and enables trust proxy', async () => {
+    assert.equal(app.get('trust proxy'), 1);
+
+    const roomId = 'AUTH01';
+    const uploadsDir = path.join(__dirname, '..', 'uploads');
+    fs.mkdirSync(uploadsDir, { recursive: true });
+    const sampleFile = path.join(uploadsDir, `range_test_${Date.now()}.mp3`);
+    fs.writeFileSync(sampleFile, Buffer.from('0123456789'));
+
+    createTestRoom(roomId, {
+      sourceType: 'upload',
+      audioFile: sampleFile,
+      playlist: [{ id: 'r1', sourceType: 'upload', audioFile: sampleFile, trackName: 'Sample', addedBy: 'Host' }],
+      currentTrackIndex: 0
+    });
+
+    try {
+      const noTokenRes = await fetch(`${baseUrl}/room/${roomId}/youtube`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: '78iVnV4HU9Y' })
+      });
+      assert.equal(noTokenRes.status, 403);
+
+      const uploadNoTokenRes = await fetch(`${baseUrl}/upload/${roomId}`, { method: 'POST' });
+      assert.equal(uploadNoTokenRes.status, 403);
+
+      // Malformed / out-of-bounds Range headers return 416 instead of throwing RangeError
+      for (const badRange of ['bytes=abc-def', 'bytes=999-1000', 'bytes=5-2', 'bytes=-']) {
+        const rangeRes = await fetch(`${baseUrl}/audio/${roomId}`, { headers: { Range: badRange } });
+        assert.equal(rangeRes.status, 416, `expected 416 for ${badRange}`);
+      }
+      // Valid suffix Range works cleanly
+      const suffixRes = await fetch(`${baseUrl}/audio/${roomId}`, { headers: { Range: 'bytes=-4' } });
+      assert.equal(suffixRes.status, 206);
+      assert.equal(await suffixRes.text(), '6789');
+    } finally {
+      try { if (fs.existsSync(sampleFile)) fs.unlinkSync(sampleFile); } catch (_) {}
+    }
+  });
+
+  it('socket handlers enforce host-only play/pause/seek, align select-track serverTimeAtUpdate, and reject NaN host-pulse', () => {
+    const roomId = 'SOCK01';
+    const room = createTestRoom(roomId, {
+      playlist: [{ id: 't1', sourceType: 'youtube_iframe', videoId: '78iVnV4HU9Y', audioFile: null, trackName: 'Song', addedBy: 'Host' }],
+      currentTrackIndex: 0
+    });
+    room.users.set('tok-guest', {
+      name: 'Guest',
+      isHost: false,
+      socketId: 'sock-guest',
+      userToken: 'tok-guest',
+      offline: false,
+      isUploading: false,
+      disconnectTimer: null
+    });
+
+    const makeFakeSocket = (id, userToken) => {
+      const s = new EventEmitter();
+      s.id = id;
+      s.data = { roomId, userToken };
+      s.emitted = [];
+      s.join = () => {};
+      s.leave = () => {};
+      s.to = () => ({ emit: () => {} });
+      const rawEmit = s.emit.bind(s);
+      s.fire = (evt, ...args) => rawEmit(evt, ...args);
+      s.emit = (evt, payload) => { s.emitted.push({ evt, payload }); };
+      EventEmitter.prototype.emit.call(io.sockets, 'connection', s);
+      return s;
+    };
+
+    const hostSock = makeFakeSocket('sock-host', 'tok-host');
+    const guestSock = makeFakeSocket('sock-guest', 'tok-guest');
+
+    // Fix #7: guest play/pause/seek rejected
+    guestSock.fire('play', { position: 10 });
+    guestSock.fire('pause', { position: 10 });
+    guestSock.fire('seek', { position: 20 });
+    assert.equal(room.isPlaying, false);
+    assert.equal(guestSock.emitted.filter(e => e.evt === 'error-msg').length, 3);
+
+    // Fix #5: select-track aligns serverTimeAtUpdate with playAt
+    hostSock.fire('select-track', { index: 0, autoPlay: true });
+    assert.equal(room.isPlaying, true);
+    assert.equal(room.serverTimeAtUpdate, room.playAt);
+
+    // Fix #6: missing / NaN serverTime in host-pulse must not poison room.position
+    room.position = 12;
+    hostSock.fire('host-pulse', { position: 15 });
+    hostSock.fire('host-pulse', { position: 15, serverTime: NaN });
+    assert.equal(room.position, 12);
+
+    // Valid host-pulse updates position cleanly
+    hostSock.fire('host-pulse', { position: 15, serverTime: Date.now() });
+    assert.ok(Number.isFinite(room.position) && room.position >= 15);
   });
 
   it('GET /api/search returns searchAvailable:false cleanly when YOUTUBE_API_KEY is unset', async () => {
@@ -397,20 +498,71 @@ describe('IFrameSyncAdapter & PlaybackController unit tests', () => {
     assert.equal(nudgeAhead.action, 'rate_nudge');
     assert.equal(nudgeAhead.rate, 0.75);
 
-    // Zone 2: > 1800ms triggers seek and respects 2500ms cooldown
+    // Zone 2: > 1800ms triggers seek and respects 2500ms cooldown + 1200ms post-seek buffer settle
     nowMs += 1000;
     const seek1 = adapter.handleDrift(-2200, 50, nowMs);
     assert.equal(seek1.action, 'seek');
     assert.equal(seek1.targetPos, 50);
 
+    // Within 1200ms after seek: ignored as buffering/settling
+    nowMs += 500;
+    assert.equal(adapter.handleDrift(-2500, 52, nowMs).action, 'buffering');
+
+    // Past 1200ms settle but within 2500ms seek cooldown
     nowMs += 1000;
     const seekBlocked = adapter.handleDrift(-2500, 55, nowMs);
     assert.equal(seekBlocked.action, 'seek_cooldown');
 
-    nowMs += 2000;
+    nowMs += 1500;
     const seek2 = adapter.handleDrift(-2500, 55, nowMs);
     assert.equal(seek2.action, 'seek');
     assert.equal(pickDiscreteRate(-500, [1]), null);
+  });
+
+  it('cues instead of auto-starting on loadTrack, tracks real YT playing/buffering states, and applies deferred seek on PLAYING', async () => {
+    const mockPlayer = makeMockPlayer({ playerState: YT_STATE.CUED, initialTime: 0 });
+    const timers = makeFakeTimers();
+    let nowMs = 10000;
+
+    const adapter = new IFrameSyncAdapter({
+      playerFactory: (_id, cfg) => {
+        cfg.events.onReady({ target: mockPlayer });
+        return mockPlayer;
+      },
+      nowFn: () => nowMs,
+      setTimeoutFn: timers.setTimeoutFn,
+      clearTimeoutFn: timers.clearTimeoutFn
+    });
+
+    await adapter.loadTrack('78iVnV4HU9Y', 'cue-test', { autoPlay: true, startPos: 0 });
+    assert.ok(mockPlayer.calls.some(c => c[0] === 'cueVideoById'));
+    assert.equal(mockPlayer.calls.some(c => c[0] === 'loadVideoById'), false);
+    assert.equal(adapter.isPlaying, false);
+
+    // playAt executes when player is still CUED -> isPlaying stays false until PLAYING event fires
+    adapter.playAt(42, nowMs, 0);
+    assert.equal(adapter.isPlaying, false);
+
+    // Buffering pauses drift correction and prevents 0 from overwriting lastKnownPosition
+    mockPlayer.setState(YT_STATE.BUFFERING);
+    adapter.handlePlayerStateChange(YT_STATE.BUFFERING);
+    mockPlayer.setCurrentTime(0);
+    assert.equal(adapter.isBuffering, true);
+    assert.equal(adapter.getCurrentTime(), 42);
+    assert.equal(adapter.handleDrift(-3000, 45, nowMs + 2000).action, 'buffering');
+
+    // Player enters PLAYING at 0 (YouTube dropped pre-play seek) -> adapter re-seeks once to 42
+    mockPlayer.setState(YT_STATE.PLAYING);
+    mockPlayer.setCurrentTime(0);
+    adapter.handlePlayerStateChange(YT_STATE.PLAYING);
+    assert.equal(adapter.isPlaying, true);
+    assert.equal(adapter.isBuffering, false);
+    assert.equal(mockPlayer.getCurrentTime(), 42);
+
+    // PAUSED resets isPlaying back to false
+    mockPlayer.setState(YT_STATE.PAUSED);
+    adapter.handlePlayerStateChange(YT_STATE.PAUSED);
+    assert.equal(adapter.isPlaying, false);
   });
 
   it('handles autoplay block with muted fallback and unlockAndCatchUp seek', async () => {

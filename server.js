@@ -16,6 +16,7 @@ const { execFile, spawn } = require('child_process');
 const compression = require('compression');
 
 const app = express();
+app.set('trust proxy', 1);
 const server = http.createServer(app);
 const backgroundIntervals = [];
 
@@ -267,6 +268,7 @@ function notifyTrackAdded(roomId, room, trackInput, legacyFilePath = null, legac
     room.isPlaying = autoPlay;
     const playAt = now + 1000;
     room.playAt = playAt;
+    room.serverTimeAtUpdate = playAt;
 
     io.to(roomId).emit('track-loaded', {
       sourceType: room.sourceType,
@@ -606,13 +608,14 @@ app.use(express.static(path.join(__dirname, 'public'), {
 
 // ─── Simple per-IP rate limiter for expensive endpoints ──────────────────────
 const rateLimitMap = new Map();
-function rateLimit(maxRequests, windowMs) {
+function rateLimit(maxRequests, windowMs, bucket = 'default') {
   return (req, res, next) => {
     const ip = req.ip || req.connection.remoteAddress || 'unknown';
+    const key = `${bucket}:${ip}`;
     const now = Date.now();
-    const entry = rateLimitMap.get(ip);
+    const entry = rateLimitMap.get(key);
     if (!entry || now - entry.windowStart > windowMs) {
-      rateLimitMap.set(ip, { count: 1, windowStart: now });
+      rateLimitMap.set(key, { count: 1, windowStart: now, windowMs });
       return next();
     }
     entry.count++;
@@ -626,8 +629,8 @@ function rateLimit(maxRequests, windowMs) {
 // Prune stale rate-limit entries every 5 minutes to prevent memory leak
 trackInterval(() => {
   const now = Date.now();
-  for (const [ip, entry] of rateLimitMap.entries()) {
-    if (now - entry.windowStart > 60000) rateLimitMap.delete(ip);
+  for (const [key, entry] of rateLimitMap.entries()) {
+    if (now - entry.windowStart > (entry.windowMs || 60000)) rateLimitMap.delete(key);
   }
 }, 5 * 60 * 1000);
 
@@ -722,7 +725,7 @@ async function searchViaYouTubeDataApi(query, apiKey) {
   return baseResults;
 }
 
-app.get('/api/search', rateLimit(20, 60000), async (req, res) => {
+app.get('/api/search', rateLimit(20, 60000, 'search'), async (req, res) => {
   const query = (req.query.q || '').trim();
   const mode = getPlaybackMode();
   const apiKey = (process.env.YOUTUBE_API_KEY || '').trim();
@@ -970,6 +973,23 @@ function resolveRequestUserName(req) {
   return sanitizeUserName(bodyUserName || headerUserName, 'Host');
 }
 
+function resolveRequestUserToken(req) {
+  let raw = req.headers['x-user-token'] || req.query.token || (req.body && req.body.userToken) || '';
+  if (typeof raw !== 'string') return '';
+  try { raw = decodeURIComponent(raw); } catch (_) {}
+  return raw.trim();
+}
+
+function isRoomMember(req, room) {
+  const token = resolveRequestUserToken(req);
+  if (!token || !room || !room.users) return false;
+  if (room.users.has(token)) return true;
+  for (const u of room.users.values()) {
+    if (u.userToken === token) return true;
+  }
+  return false;
+}
+
 // ── Cloud-safe YouTube IFrame endpoint ────────────────────────────────────────
 async function handleAddYouTubeTrack(req, res) {
   const roomId = (req.params.roomId || '').toUpperCase();
@@ -977,6 +997,7 @@ async function handleAddYouTubeTrack(req, res) {
 
   const room = rooms.get(roomId);
   if (!room) return res.status(404).json({ error: 'Room not found' });
+  if (!isRoomMember(req, room)) return res.status(403).json({ error: 'You must join the room before adding songs' });
 
   const userName = resolveRequestUserName(req);
   const videoId = extractVideoId((req.body && req.body.url) || '');
@@ -1016,10 +1037,10 @@ async function handleAddYouTubeTrack(req, res) {
   });
 }
 
-app.post('/room/:roomId/youtube', handleAddYouTubeTrack);
+app.post('/room/:roomId/youtube', rateLimit(30, 60000, 'yt'), handleAddYouTubeTrack);
 
 // ── YouTube download endpoint (cloud_safe delegates to YouTube IFrame) ────────
-app.post('/download/:roomId', async (req, res) => {
+app.post('/download/:roomId', rateLimit(30, 60000, 'download'), async (req, res) => {
   if (getPlaybackMode() === 'cloud_safe') {
     return handleAddYouTubeTrack(req, res);
   }
@@ -1029,6 +1050,7 @@ app.post('/download/:roomId', async (req, res) => {
 
   const room = rooms.get(roomId);
   if (!room) return res.status(404).json({ error: 'Room not found' });
+  if (!isRoomMember(req, room)) return res.status(403).json({ error: 'You must join the room before adding songs' });
   if (room.downloading) return res.status(409).json({ error: 'Already downloading' });
 
   const userName = resolveRequestUserName(req);
@@ -1101,7 +1123,7 @@ app.post('/download/:roomId', async (req, res) => {
 });
 
 // ── File upload endpoint ──────────────────────────────────────────────────────
-app.post('/upload/:roomId', (req, res) => {
+app.post('/upload/:roomId', rateLimit(10, 60000, 'upload'), (req, res) => {
   const roomId = (req.params.roomId || '').toUpperCase();
   if (!ROOM_ID_VALIDATOR.test(roomId)) return res.status(400).json({ error: 'Invalid room ID' });
 
@@ -1109,7 +1131,9 @@ app.post('/upload/:roomId', (req, res) => {
   res.setTimeout(300000);
 
   const room = rooms.get(roomId);
-  const userToken = req.headers['x-user-token'] || req.query.token;
+  if (!room) return res.status(404).json({ error: 'Room not found' });
+  if (!isRoomMember(req, room)) return res.status(403).json({ error: 'You must join the room before uploading files' });
+  const userToken = resolveRequestUserToken(req);
   let rawName = req.headers['x-user-name'] || req.query.userName || 'Host';
   if (rawName) {
     try { rawName = decodeURIComponent(rawName); } catch (_) {}
@@ -1284,9 +1308,25 @@ app.get('/audio/:roomId', (req, res) => {
   }
 
   if (range) {
-    const [startStr, endStr] = range.replace(/bytes=/, '').split('-');
-    const start = parseInt(startStr, 10);
-    const end = endStr ? parseInt(endStr, 10) : fileSize - 1;
+    const match = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+    if (!match || (!match[1] && !match[2])) {
+      res.setHeader('Content-Range', `bytes */${fileSize}`);
+      return res.status(416).end();
+    }
+    let start;
+    let end;
+    if (!match[1]) {
+      const suffixLen = parseInt(match[2], 10);
+      start = Math.max(0, fileSize - suffixLen);
+      end = fileSize - 1;
+    } else {
+      start = parseInt(match[1], 10);
+      end = match[2] ? Math.min(parseInt(match[2], 10), fileSize - 1) : fileSize - 1;
+    }
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= fileSize || start > end) {
+      res.setHeader('Content-Range', `bytes */${fileSize}`);
+      return res.status(416).end();
+    }
     res.writeHead(206, {
       'Content-Range': `bytes ${start}-${end}/${fileSize}`,
       'Accept-Ranges': 'bytes',
@@ -1467,10 +1507,21 @@ io.on('connection', socket => {
     }
   });
 
-  // Playback events — any user can send these
-  socket.on('play', ({ position }) => {
+  function canControlRoom(room, sock) {
+    const token = sock.data.userToken;
+    const isHostOrCreator = (sock.id === room.hostId || token === room.hostToken || token === room.creatorToken);
+    if (isHostOrCreator) return true;
+    const onlineUsers = [...room.users.values()].filter(u => !u.offline);
+    return onlineUsers.length <= 1;
+  }
+
+  // Playback events — host/creator (or solo listener) only
+  socket.on('play', ({ position } = {}) => {
     const room = rooms.get(socket.data.roomId);
     if (!room) return;
+    if (!canControlRoom(room, socket)) {
+      return socket.emit('error-msg', { message: 'Only the host can control playback' });
+    }
     // Fix 2b: Validate position input
     const pos = (typeof position === 'number' && Number.isFinite(position) && position >= 0) ? position : 0;
     const now = Date.now();
@@ -1485,18 +1536,19 @@ io.on('connection', socket => {
   });
 
   // Host real-time playback position pulse relay with server-side moving average smoothing
-  socket.on('host-pulse', ({ position, serverTime, hardwareLatency }) => {
+  socket.on('host-pulse', ({ position, serverTime, hardwareLatency } = {}) => {
     const room = rooms.get(socket.data.roomId);
     if (!room) return;
     const user = room.users.get(socket.data.userToken);
     if (!user || !user.isHost) return;
 
-    // Fix 2b: Validate position input
+    // Fix 2b: Validate position and serverTime inputs
     if (typeof position !== 'number' || !Number.isFinite(position) || position < 0) return;
+    if (typeof serverTime !== 'number' || !Number.isFinite(serverTime)) return;
 
     // Fix 2c: Reject stale host-pulses (>10s old) — e.g. buffered frames flushed after phone wake
     const now = Date.now();
-    if (typeof serverTime === 'number' && Math.abs(now - serverTime) > 10000) {
+    if (Math.abs(now - serverTime) > 10000) {
       console.log(`[Room ${room.id}] Rejected stale host-pulse (age: ${Math.abs(now - serverTime)}ms)`);
       return;
     }
@@ -1527,9 +1579,12 @@ io.on('connection', socket => {
     });
   });
 
-  socket.on('pause', ({ position }) => {
+  socket.on('pause', ({ position } = {}) => {
     const room = rooms.get(socket.data.roomId);
     if (!room) return;
+    if (!canControlRoom(room, socket)) {
+      return socket.emit('error-msg', { message: 'Only the host can control playback' });
+    }
     // Fix 2b: Validate position input
     const pos = (typeof position === 'number' && Number.isFinite(position) && position >= 0) ? position : room.position;
     room.isPlaying = false;
@@ -1539,9 +1594,12 @@ io.on('connection', socket => {
     io.to(room.id).emit('pause', { position: room.position });
   });
 
-  socket.on('seek', ({ position }) => {
+  socket.on('seek', ({ position } = {}) => {
     const room = rooms.get(socket.data.roomId);
     if (!room) return;
+    if (!canControlRoom(room, socket)) {
+      return socket.emit('error-msg', { message: 'Only the host can control playback' });
+    }
     // Fix 2b: Validate position input
     const pos = (typeof position === 'number' && Number.isFinite(position) && position >= 0) ? position : 0;
     const now = Date.now();
@@ -1554,16 +1612,12 @@ io.on('connection', socket => {
   });
 
   // Playlist track selection (Host or Creator)
-  socket.on('select-track', ({ index, autoPlay }) => {
+  socket.on('select-track', ({ index, autoPlay } = {}) => {
     const room = rooms.get(socket.data.roomId);
     if (!room || index < 0 || index >= room.playlist.length) return;
 
     const token = socket.data.userToken;
-    const isHostOrCreator = (socket.id === room.hostId || token === room.hostToken || token === room.creatorToken);
-    const onlineUsers = [...room.users.values()].filter(u => !u.offline);
-    const isSolo = onlineUsers.length <= 1;
-
-    if (!isHostOrCreator && !isSolo) {
+    if (!canControlRoom(room, socket)) {
       return socket.emit('error-msg', { message: 'Only the host can switch songs' });
     }
 
@@ -1579,6 +1633,7 @@ io.on('connection', socket => {
     const now = Date.now();
     const track = room.playlist[index];
     const sourceType = resolveTrackSourceType(track);
+    const playAt = shouldAutoPlay ? now + 1000 : null;
 
     room.currentTrackIndex = index;
     room.sourceType = sourceType;
@@ -1589,9 +1644,7 @@ io.on('connection', socket => {
     room.isPlaying = shouldAutoPlay;
     room.position = 0;
     room.positionHistory = [];
-    room.serverTimeAtUpdate = now;
-
-    const playAt = shouldAutoPlay ? now + 1000 : null;
+    room.serverTimeAtUpdate = playAt || now;
     room.playAt = playAt;
 
     io.to(room.id).emit('track-loaded', {

@@ -125,6 +125,11 @@
       this.isReady = false;
       this.active = false;
       this.isPlaying = false;
+      this.isBuffering = false;
+      this.playRequested = false;
+      this.lastPlayRequestAt = 0;
+      this.pendingSeekTarget = null;
+      this.lastSeekIssuedAt = 0;
       this.currentVideoId = null;
       this.currentTrackKey = null;
       this.duration = 0;
@@ -273,6 +278,10 @@
       this.errorBlocked = false;
       this.lastErrorCode = null;
       this.isPlaying = false;
+      this.isBuffering = false;
+      this.playRequested = false;
+      this.pendingSeekTarget = null;
+      this.lastSeekIssuedAt = 0;
       this.currentVideoId = videoId;
       this.currentTrackKey = key;
       this.lastKnownPosition = Math.max(0, startPos || 0);
@@ -290,10 +299,11 @@
         }
       } catch (_) {}
 
-      if (autoPlay && typeof player.loadVideoById === 'function') {
-        player.loadVideoById({ videoId, startSeconds: this.lastKnownPosition });
-      } else if (typeof player.cueVideoById === 'function') {
+      // Always cue first so playback waits for scheduled playAt instead of racing ahead
+      if (typeof player.cueVideoById === 'function') {
         player.cueVideoById({ videoId, startSeconds: this.lastKnownPosition });
+      } else if (autoPlay && typeof player.loadVideoById === 'function') {
+        player.loadVideoById({ videoId, startSeconds: this.lastKnownPosition });
       }
 
       this._refreshDuration();
@@ -331,11 +341,8 @@
 
       if (delayMs > 30) {
         this.lastKnownPosition = safePos;
-        try {
-          if (typeof this.player.seekTo === 'function') {
-            this.player.seekTo(safePos, true);
-          }
-        } catch (_) {}
+        this.playRequested = true;
+        this.lastPlayRequestAt = this.nowFn();
         this.playTimeout = this.setTimeoutFn(() => {
           this.playTimeout = null;
           this._executePlay(safePos);
@@ -354,14 +361,20 @@
 
       this.endedFired = false;
       this.lastKnownPosition = clampedPos;
-      this.isPlaying = true;
+      this.playRequested = true;
+      this.lastPlayRequestAt = this.nowFn();
+      this.pendingSeekTarget = clampedPos;
+      this.lastSeekIssuedAt = this.nowFn();
 
       try {
-        if (typeof this.player.seekTo === 'function') {
+        if (clampedPos > 0.25 && typeof this.player.seekTo === 'function') {
           this.player.seekTo(clampedPos, true);
         }
         if (typeof this.player.playVideo === 'function') {
           this.player.playVideo();
+        }
+        if (typeof this.player.getPlayerState === 'function') {
+          this.isPlaying = this.player.getPlayerState() === YT_STATE.PLAYING;
         }
       } catch (_) {}
 
@@ -424,13 +437,17 @@
         if (typeof targetPos === 'number' && Number.isFinite(targetPos)) {
           const cur = this.getCurrentTime();
           if (Math.abs(cur - targetPos) > 0.35 && typeof this.player.seekTo === 'function') {
-            this.player.seekTo(Math.max(0, targetPos), true);
-            this.lastKnownPosition = Math.max(0, targetPos);
+            const clamped = Math.max(0, targetPos);
+            this.player.seekTo(clamped, true);
+            this.lastKnownPosition = clamped;
+            this.pendingSeekTarget = clamped;
+            this.lastSeekIssuedAt = this.nowFn();
           }
         }
         if (this.isRoomPlaying() && !this.errorBlocked && typeof this.player.playVideo === 'function') {
+          this.playRequested = true;
+          this.lastPlayRequestAt = this.nowFn();
           this.player.playVideo();
-          this.isPlaying = true;
         }
       } catch (_) {}
 
@@ -443,6 +460,9 @@
       this._clearTimers();
       this.pendingPlay = null;
       this.isPlaying = false;
+      this.isBuffering = false;
+      this.playRequested = false;
+      this.pendingSeekTarget = null;
       this.resetRate();
 
       if (typeof position === 'number' && Number.isFinite(position)) {
@@ -466,6 +486,9 @@
       this._clearTimers();
       this.active = false;
       this.isPlaying = false;
+      this.isBuffering = false;
+      this.playRequested = false;
+      this.pendingSeekTarget = null;
       this.pendingPlay = null;
       this.endedFired = true; // Suppress any late ENDED event from the outgoing track
       this.resetRate();
@@ -525,6 +548,10 @@
     handleDrift(smoothedDriftMs, targetPos, nowMs = this.nowFn()) {
       if (!this.active || !this.isReady || !this.player || this.errorBlocked) {
         return { action: 'ignored' };
+      }
+
+      if (this.isBuffering || (this.lastSeekIssuedAt > 0 && (nowMs - this.lastSeekIssuedAt) < 1200)) {
+        return { action: 'buffering', driftMs: smoothedDriftMs };
       }
 
       const absDrift = Math.abs(smoothedDriftMs);
@@ -587,6 +614,7 @@
         }
       } catch (_) {}
       this.lastHardSeekTime = nowMs;
+      this.lastSeekIssuedAt = nowMs;
       this.lastKnownPosition = clampedTarget;
       return { action: 'seek', targetPos: clampedTarget, driftMs: smoothedDriftMs };
     }
@@ -595,9 +623,22 @@
       if (!this.player || typeof this.player.getCurrentTime !== 'function') {
         return this.lastKnownPosition;
       }
+      if (this.isBuffering) {
+        return this.lastKnownPosition;
+      }
       try {
+        if (typeof this.player.getPlayerState === 'function') {
+          const pState = this.player.getPlayerState();
+          if (pState === YT_STATE.BUFFERING || pState === YT_STATE.UNSTARTED) {
+            return this.lastKnownPosition;
+          }
+        }
         const cur = this.player.getCurrentTime();
         if (typeof cur === 'number' && Number.isFinite(cur) && cur >= 0) {
+          // Ignore transient 0 readings while YouTube is still settling after a seek
+          if (cur === 0 && this.lastKnownPosition > 1 && (this.nowFn() - this.lastSeekIssuedAt) < 1500) {
+            return this.lastKnownPosition;
+          }
           this.lastKnownPosition = this.duration > 0 ? Math.min(this.duration, cur) : cur;
         }
       } catch (_) {}
@@ -615,9 +656,22 @@
 
       if (playerState === YT_STATE.PLAYING) {
         this.isPlaying = true;
+        this.isBuffering = false;
         if (this.autoplayCheckTimer !== null) {
           this.clearTimeoutFn(this.autoplayCheckTimer);
           this.autoplayCheckTimer = null;
+        }
+        // Apply deferred seek once playback actually starts if YouTube dropped the pre-play seek
+        if (this.pendingSeekTarget !== null && typeof this.player?.seekTo === 'function') {
+          const target = this.pendingSeekTarget;
+          this.pendingSeekTarget = null;
+          let actual = 0;
+          try { actual = this.player.getCurrentTime() || 0; } catch (_) {}
+          if (Math.abs(actual - target) > 0.8) {
+            try { this.player.seekTo(target, true); } catch (_) {}
+            this.lastKnownPosition = target;
+            this.lastSeekIssuedAt = this.nowFn();
+          }
         }
         if (!this.autoplayMuted && typeof this.onAutoplayRecovered === 'function') {
           this.onAutoplayRecovered();
@@ -625,8 +679,14 @@
         return;
       }
 
-      // Ignore transient BUFFERING (3) so seekTo/network blips never trigger room pauses
       if (playerState === YT_STATE.BUFFERING) {
+        this.isBuffering = true;
+        return;
+      }
+
+      if (playerState === YT_STATE.PAUSED || playerState === YT_STATE.CUED || playerState === YT_STATE.UNSTARTED) {
+        this.isPlaying = false;
+        this.isBuffering = false;
         return;
       }
 
@@ -634,6 +694,8 @@
         if (this.endedFired || this.errorBlocked) return;
         this.endedFired = true;
         this.isPlaying = false;
+        this.isBuffering = false;
+        this.playRequested = false;
         this.resetRate();
         if (typeof this.onEnded === 'function') {
           this.onEnded(this.activeGeneration);

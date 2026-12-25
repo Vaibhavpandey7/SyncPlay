@@ -123,7 +123,17 @@ describe('Gate 2 regression tests for uncovered edge-case bugs', () => {
       downloading: false,
       allOfflineSince: 0,
       createdAt: Date.now(),
-      users: new Map()
+      users: new Map([
+        ['tok-host', {
+          name: 'Host',
+          isHost: true,
+          socketId: 'sock-host',
+          userToken: 'tok-host',
+          offline: false,
+          isUploading: false,
+          disconnectTimer: null
+        }]
+      ])
     });
 
     it('falls back to videoId when cache-hit getVideoTitle returns null', async () => {
@@ -140,7 +150,7 @@ describe('Gate 2 regression tests for uncovered edge-case bugs', () => {
 
       const res = await fetch(`${baseUrl}/download/${roomId}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'x-user-token': 'tok-host' },
         body: JSON.stringify({ url: videoId, userName: 'Host' })
       });
       assert.equal(res.status, 200);
@@ -166,7 +176,7 @@ describe('Gate 2 regression tests for uncovered edge-case bugs', () => {
 
       const res = await fetch(`${baseUrl}/download/${roomId}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'x-user-token': 'tok-host' },
         body: JSON.stringify({ url: videoId, userName: 'Host' })
       });
       assert.equal(res.status, 200);
