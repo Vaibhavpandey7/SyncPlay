@@ -59,8 +59,12 @@ async function main() {
   if (fs.existsSync(dockerfilePath)) {
     const dockerfile = fs.readFileSync(dockerfilePath, 'utf-8');
     assert.match(dockerfile, /FROM\s+node:22-slim/i, 'Dockerfile must use node:22-slim');
-    assert.match(dockerfile, /curl\s+-fsSL\s+https:\/\/github\.com\/yt-dlp\/yt-dlp\/releases\/latest\/download\/yt-dlp/, 'Dockerfile must fetch latest yt-dlp with curl -fsSL');
-    console.log('[PASS] Dockerfile uses node:22-slim and curl -fsSL latest yt-dlp.');
+    if (/yt-dlp/i.test(dockerfile)) {
+      assert.match(dockerfile, /curl\s+-fsSL\s+https:\/\/github\.com\/yt-dlp\/yt-dlp\/releases\/latest\/download\/yt-dlp/, 'Dockerfile must fetch latest yt-dlp with curl -fsSL when bundling yt-dlp');
+      console.log('[PASS] Dockerfile uses node:22-slim and curl -fsSL latest yt-dlp.');
+    } else {
+      console.log('[PASS] Dockerfile uses node:22-slim (slimmed for cloud_safe mode without yt-dlp).');
+    }
   }
 
   // 3. Validate buildDownloadAttempts + buildYtdlpArgs matrix against R1/R3 invariants

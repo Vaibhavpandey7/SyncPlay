@@ -1,19 +1,12 @@
 FROM node:22-slim
 
-# Install ffmpeg, python3, curl, and ca-certificates (needed for audio conversion and yt-dlp)
-RUN apt-get update && apt-get install -y \
+# Install ffmpeg (used solely for optional compression of user-uploaded audio files)
+RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
-    python3 \
-    curl \
     ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-
-# Install latest yt-dlp release binary and verify runtime versions
-ARG YTDLP_CACHE_BUST=1
-RUN curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \
-    && chmod a+rx /usr/local/bin/yt-dlp \
-    && yt-dlp --version \
-    && node -v
+    && rm -rf /var/lib/apt/lists/* \
+    && node -v \
+    && ffmpeg -version | head -n 1
 
 WORKDIR /app
 
@@ -28,7 +21,10 @@ RUN chmod +x ./ffmpeg 2>/dev/null || true
 # Create cache and uploads dirs
 RUN mkdir -p cache uploads
 
-# Expose port (Railway sets PORT env var automatically)
+# Default to cloud-safe playback (official YouTube IFrame Player API + user uploads)
+ENV PLAYBACK_MODE=cloud_safe
+
+# Expose port (Railway/Render sets PORT env var automatically)
 EXPOSE 3000
 
 CMD ["node", "server.js"]

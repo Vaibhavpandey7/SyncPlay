@@ -36,6 +36,12 @@ const state = {
   driftInterval: null,
   playlist: [],
   currentTrackIndex: -1,
+  playbackMode: 'cloud_safe',
+  searchAvailable: true,
+  lastSyncTargetPos: 0,
+  lastSyncServerTime: 0,
+  lastLostRoomPlaylist: [],
+  iframeUnlockMode: null, // null | 'muted' | 'blocked'
   offsetHistory: [], // Rolling 5-sample buffer for network jitter smoothing
   lastHardSeekTime: 0, // Fix 2f: Timestamp of last hard seek for cooldown debouncing
   sync: {
@@ -162,6 +168,10 @@ class WebAudioSyncEngine {
   }
 
   updateUnlockUI() {
+    if (typeof updateGlobalUnlockBanner === 'function') {
+      updateGlobalUnlockBanner();
+      return;
+    }
     const banner = document.getElementById('audio-unlock-banner');
     if (!banner) return;
     const isSuspended = this.ctx && this.ctx.state === 'suspended';
@@ -510,6 +520,109 @@ class WebAudioSyncEngine {
 
 const audioEngine = new WebAudioSyncEngine();
 
+function showYouTubeErrorUI(message, { showSkip = false } = {}) {
+  showErr(ytError, '❌ ' + message, 0);
+  if (ytErrorActions) {
+    ytErrorActions.classList.remove('hidden');
+  }
+  if (btnYtSkipNext) {
+    btnYtSkipNext.classList.toggle('hidden', !showSkip);
+  }
+}
+
+function clearYouTubeErrorUI() {
+  if (ytError) {
+    clearTimeout(ytError._errTimer);
+    ytError._errTimer = null;
+    ytError.classList.add('hidden');
+  }
+  ytErrorActions?.classList.add('hidden');
+}
+
+function updateGlobalUnlockBanner() {
+  const banner = document.getElementById('audio-unlock-banner');
+  if (!banner) return;
+  const titleEl = document.getElementById('unlock-title');
+  const subEl = document.getElementById('unlock-sub');
+  const btnEl = document.getElementById('btn-unlock-audio');
+
+  if (controller && controller.activeType === 'youtube_iframe' && state.iframeUnlockMode) {
+    if (state.iframeUnlockMode === 'muted') {
+      if (titleEl) titleEl.textContent = 'Tap to unmute YouTube audio';
+      if (subEl) subEl.textContent = 'Playback is synced muted until you tap';
+      if (btnEl) btnEl.textContent = 'Unmute & Sync';
+    } else {
+      if (titleEl) titleEl.textContent = 'Tap to start & sync YouTube playback';
+      if (subEl) subEl.textContent = 'Your browser paused autoplay — tap to catch up';
+      if (btnEl) btnEl.textContent = 'Tap to Play';
+    }
+    banner.classList.remove('hidden');
+    return;
+  }
+
+  const isSuspended = audioEngine.ctx && audioEngine.ctx.state === 'suspended';
+  const shouldShow = state.roomIsPlaying && (!controller || controller.activeType !== 'youtube_iframe') && isSuspended;
+  if (shouldShow) {
+    if (titleEl) titleEl.textContent = 'Tap to enable audio';
+    if (subEl) subEl.textContent = 'Your mobile browser requires a tap to start playing';
+    if (btnEl) btnEl.textContent = 'Tap to Listen';
+  }
+  banner.classList.toggle('hidden', !shouldShow);
+}
+
+const { IFrameSyncAdapter, PlaybackController } = window.SyncPlayPlayback;
+
+const iframeAdapter = new IFrameSyncAdapter({
+  containerId: 'yt-player-host',
+  initialVolume: !isNaN(state.volume) ? Math.max(0, Math.min(1, state.volume)) : 1.0,
+  isRoomPlaying: () => state.roomIsPlaying,
+  onDuration: dur => {
+    if (controller.activeType === 'youtube_iframe' && dur > 0) {
+      state.duration = dur;
+      displayDuration.textContent = fmt(dur);
+    }
+  },
+  onAutoplayBlocked: ({ mode }) => {
+    if (controller.activeType !== 'youtube_iframe') return;
+    state.iframeUnlockMode = mode === 'muted' ? 'muted' : 'blocked';
+    updateGlobalUnlockBanner();
+  },
+  onAutoplayRecovered: () => {
+    state.iframeUnlockMode = null;
+    updateGlobalUnlockBanner();
+  },
+  onError: ({ message }) => {
+    const canSkip = state.isHost && state.playlist && state.currentTrackIndex + 1 < state.playlist.length;
+    showYouTubeErrorUI(message, { showSkip: canSkip });
+    showToast('⚠️ ' + message, 8000);
+    setPlayingVisuals(false);
+    setSyncStatus('error');
+  }
+});
+
+const controller = new PlaybackController({
+  audioEngine,
+  iframeAdapter,
+  onSwitchToIframe: () => {
+    if (visualizerAnimFrame) {
+      cancelAnimationFrame(visualizerAnimFrame);
+      visualizerAnimFrame = null;
+    }
+    albumArtWrap?.classList.add('hidden');
+    artBars?.classList.add('hidden');
+    ytPlayerWrap?.classList.remove('hidden');
+    playerCard?.classList.add('is-iframe');
+  },
+  onSwitchToUpload: () => {
+    state.iframeUnlockMode = null;
+    ytPlayerWrap?.classList.add('hidden');
+    playerCard?.classList.remove('is-iframe');
+    albumArtWrap?.classList.remove('hidden');
+    artBars?.classList.remove('hidden');
+    updateGlobalUnlockBanner();
+  }
+});
+
 // ─── DOM refs ─────────────────────────────────────────────────────────────────
 const $ = id => document.getElementById(id);
 const pages = { landing: $('page-landing'), room: $('page-room') };
@@ -521,6 +634,7 @@ const inputRoomCode   = $('input-room-code');
 const btnCreate       = $('btn-create');
 const btnJoin         = $('btn-join');
 const landingError    = $('landing-error');
+const btnRecreateRoom = $('btn-recreate-room');
 
 // Header
 const displayRoomId   = $('display-room-id');
@@ -537,6 +651,9 @@ const panelFile       = $('panel-file');
 const inputYtUrl      = $('input-yt-url');
 const btnLoadYt       = $('btn-load-yt');
 const ytError         = $('yt-error');
+const ytErrorActions  = $('yt-error-actions');
+const btnYtSwitchUpload = $('btn-yt-switch-upload');
+const btnYtSkipNext   = $('btn-yt-skip-next');
 const dropZone        = $('drop-zone');
 const inputFile       = $('input-file');
 const fileError       = $('file-error');
@@ -576,6 +693,7 @@ window.addEventListener('offline', () => {
 const guestWaiting    = $('guest-waiting');
 const hostPrompt      = $('host-prompt');
 const playerCard      = $('player-card');
+const ytPlayerWrap    = $('yt-player-wrap');
 const albumArtWrap    = $('album-art-wrap');
 const albumArtImg     = $('album-art-img');
 const artBars         = $('art-bars');
@@ -689,16 +807,34 @@ async function syncClock() {
   const samples = [];
   
   // Use Socket.io WebSocket ping if available for ultra-low latency, fallback to HTTP
+  const fetchPingMeta = () => fetch('/ping')
+    .then(r => {
+      if (r.status === 502 || r.status === 503) {
+        showReconnectBanner('⏳ Waking up SyncPlay server…');
+        return null;
+      }
+      if (!r.ok) return null;
+      return r.json();
+    })
+    .then(d => {
+      if (d) {
+        if (d.playbackMode) state.playbackMode = d.playbackMode;
+        if (typeof d.searchAvailable === 'boolean') {
+          state.searchAvailable = d.searchAvailable;
+          applySearchAvailabilityUI();
+        }
+      }
+      return d?.serverTime || null;
+    })
+    .catch(() => null);
+
   const getPing = () => {
     if (state.socket && state.socket.connected) {
       return new Promise(resolve => {
         let timedOut = false;
         const timer = setTimeout(() => {
           timedOut = true;
-          fetch('/ping')
-            .then(r => r.json())
-            .then(d => resolve(d.serverTime))
-            .catch(() => resolve(null));
+          fetchPingMeta().then(resolve);
         }, 1500);
 
         state.socket.emit('ping-clock', res => {
@@ -708,11 +844,12 @@ async function syncClock() {
         });
       });
     }
-    return fetch('/ping')
-      .then(r => r.json())
-      .then(d => d.serverTime)
-      .catch(() => null);
+    return fetchPingMeta();
   };
+
+  if (!state.roomId) {
+    fetchPingMeta();
+  }
 
   for (let i = 0; i < 6; i++) {
     const t1 = Date.now();
@@ -793,7 +930,20 @@ function connectSocket() {
             hideReconnectBanner();
             showToast('🟢 Reconnected to room');
           } else if (res && res.error) {
-            showToast('❌ ' + res.error);
+            const lostYt = (state.playlist || []).filter(t => t && (t.sourceType === 'youtube_iframe' || t.videoId));
+            const lostUploads = (state.playlist || []).some(t => t && t.sourceType === 'upload');
+            state.lastLostRoomPlaylist = lostYt;
+            const lostMsg = /not found/i.test(res.error)
+              ? (lostYt.length > 0
+                  ? `Room expired after server sleep. Recreate it to restore your ${lostYt.length} YouTube track(s)${lostUploads ? ' (re-upload local files)' : ''}.`
+                  : 'Room expired or server restarted. Create or join a new room.')
+              : res.error;
+            showToast('⚠️ ' + lostMsg, 7000);
+            showErr(landingError, lostMsg, 0);
+            if (btnRecreateRoom) {
+              btnRecreateRoom.classList.toggle('hidden', !(/not found/i.test(res.error) && lostYt.length > 0));
+            }
+            controller.teardownAll();
             state.roomId = null;
             state.isHost = false;
             sessionStorage.removeItem('syncplay_room_id');
@@ -899,17 +1049,29 @@ function connectSocket() {
     }
   });
 
-  // Track ready — load audio for everyone
-  state.socket.on('track-loaded', ({ trackName, thumbnail, audioUrl, playlist, currentTrackIndex, autoPlay, playAt }) => {
+  // Track ready — load audio upload OR official YouTube IFrame player
+  state.socket.on('track-loaded', ({ sourceType, videoId, trackName, thumbnail, audioUrl, playlist, currentTrackIndex, autoPlay, playAt }) => {
+    clearYouTubeErrorUI();
     state.roomIsPlaying = !!autoPlay;
     state.offsetHistory = [];
     setPlayingVisuals(!!autoPlay);
-    const trackKey = `${state.roomId}_${currentTrackIndex !== undefined ? currentTrackIndex : 0}_${trackName}`;
-    loadAudio(audioUrl, trackName, 0, () => {
-      if (autoPlay && playAt) {
-        schedulePlay(0, playAt);
-      }
-    }, thumbnail, trackKey);
+    const resolvedType = sourceType || (videoId ? 'youtube_iframe' : 'upload');
+    const trackKey = `${state.roomId}_${currentTrackIndex !== undefined ? currentTrackIndex : 0}_${resolvedType}_${videoId || trackName}`;
+
+    if (resolvedType === 'youtube_iframe' && videoId) {
+      loadYouTubeTrack(videoId, trackName, 0, () => {
+        if (autoPlay && playAt) {
+          schedulePlay(0, playAt);
+        }
+      }, thumbnail, trackKey, !!autoPlay);
+    } else {
+      loadAudio(audioUrl, trackName, 0, () => {
+        if (autoPlay && playAt) {
+          schedulePlay(0, playAt);
+        }
+      }, thumbnail, trackKey);
+    }
+
     if (playlist) {
       state.playlist = playlist;
       state.currentTrackIndex = currentTrackIndex;
@@ -933,13 +1095,26 @@ function connectSocket() {
 
   // Room cleared (playlist empty)
   state.socket.on('room-cleared', () => {
-    audioEngine.stop();
+    clearTimeout(state.sync.playTimeout);
+    clearInterval(state.progressInterval);
+    clearYouTubeErrorUI();
+    controller.teardownAll();
+    if (visualizerAnimFrame) {
+      cancelAnimationFrame(visualizerAnimFrame);
+      visualizerAnimFrame = null;
+    }
+    state.iframeUnlockMode = null;
+    updateGlobalUnlockBanner();
     playerCard.classList.add('hidden');
+    playerCard.classList.remove('is-iframe');
+    ytPlayerWrap?.classList.add('hidden');
     controlsBar.classList.add('hidden');
     hostPrompt.classList.remove('hidden');
     state.playlist = [];
     state.currentTrackIndex = -1;
     state.offsetHistory = [];
+    state.duration = 0;
+    state.roomIsPlaying = false;
     renderPlaylist([], -1);
     showToast('Playlist is now empty');
   });
@@ -952,6 +1127,8 @@ function connectSocket() {
   // Playback events — ALL clients (host & guests) process these symmetrically
   state.socket.on('play',  ({ position, playAt }) => {
     state.roomIsPlaying = true;
+    state.lastSyncTargetPos = position;
+    state.lastSyncServerTime = playAt || (Date.now() + state.clockOffset);
     state.offsetHistory = [];
     schedulePlay(position, playAt);
   });
@@ -959,108 +1136,137 @@ function connectSocket() {
     state.roomIsPlaying = false;
     state.offsetHistory = [];
     clearTimeout(state.sync.playTimeout);
-    audioEngine.pause(position);
+    controller.pause(position);
     state.sync.active = false;
     setPlayingVisuals(false);
   });
   state.socket.on('seek',  ({ position, playAt, isPlaying }) => {
     state.roomIsPlaying = isPlaying;
+    state.lastSyncTargetPos = position;
+    state.lastSyncServerTime = playAt || (Date.now() + state.clockOffset);
     state.offsetHistory = [];
     clearTimeout(state.sync.playTimeout);
     if (isPlaying && playAt) {
       schedulePlay(position, playAt);
     } else {
-      audioEngine.pause(position);
+      controller.pause(position);
       state.sync.active = false;
       setPlayingVisuals(false);
     }
   });
 
-  // ─── Hybrid Sync Controller ───────────────────────────────────────────────────
-  // Zone 0: |drift| <= 5ms   → Perfect, no action
-  // Zone 1: 5ms  < |drift| <= 150ms → Gentle speed nudge (±1%, inaudible)
-  // Zone 2: 150ms < |drift| <= 500ms → Strong speed nudge (±3%)
-  // Zone 3: |drift| > 500ms  → Hard seek (instant correction)
+  // ─── Dual-Engine Sync Controller ──────────────────────────────────────────────
+  // WebAudio ('upload'): ±1%/±3% continuous rate nudge + 500ms hard seek
+  // YouTube IFrame ('youtube_iframe'): 350ms deadband + discrete rate + 1800ms seek
   state.socket.on('sync-pulse', ({ position, serverTime, isPlaying, hostHardwareLatency }) => {
-    if (!isPlaying || state.isSeeking || !audioEngine.duration) return;
+    if (!isPlaying || state.isSeeking) return;
 
-    // Fix 2d: Ignore sync-pulses while audio buffer is still loading/decoding
-    if (!audioEngine.buffer) return;
+    state.lastSyncTargetPos = position;
+    state.lastSyncServerTime = serverTime;
 
-    if (state.isHost) {
-      audioEngine.resetRate();
-      setSyncStatus('host');
-      return;
-    }
-
-    const nowServer = Date.now() + state.clockOffset;
-    const elapsedSincePulse = (nowServer - serverTime) / 1000;
-    
-    // Auto-detect hardware audio speaker output latency difference between Guest and Host
-    const guestHW = audioEngine.getHardwareLatency();
-    const hostHW = typeof hostHardwareLatency === 'number' ? hostHardwareLatency : 0;
-    const autoHwOffsetSec = guestHW - hostHW;
-
-    // Total offset = Auto Hardware Latency Compensation + User Manual Offset
-    const userManualOffsetSec = state.audioOffsetMs / 1000;
-    const totalOffsetSec = autoHwOffsetSec + userManualOffsetSec;
-
-    const targetPos = position + elapsedSincePulse + totalOffsetSec;
-
-    // CRITICAL: If room is playing but guest is NOT playing yet (e.g. late buffer decode, late join, or un-muted)
-    if (!audioEngine.isPlaying) {
-      if (audioEngine.buffer && targetPos < audioEngine.duration) {
-        console.log(`[Sync] Catching up unsynced guest playback from pulse at targetPos=${targetPos.toFixed(2)}s`);
-        audioEngine.playAt(targetPos, Date.now() + state.clockOffset + 50, state.clockOffset);
-        setPlayingVisuals(true);
-        state.roomIsPlaying = true;
-      }
-      return;
-    }
-
-    const curTime = audioEngine.getCurrentTime();
-    const rawDrift = curTime - targetPos;
-    const rawDriftMs = Math.round(rawDrift * 1000);
-
-    // Rolling 5-sample moving average — filters out single Wi-Fi jitter spikes
-    state.offsetHistory.push(rawDriftMs);
-    if (state.offsetHistory.length > 5) state.offsetHistory.shift();
-    const smoothedDriftMs = Math.round(
-      state.offsetHistory.reduce((a, b) => a + b, 0) / state.offsetHistory.length
-    );
-    const absDrift = Math.abs(smoothedDriftMs);
-
-    if (absDrift > 500) {
-      // Fix 2f: Debounce hard seeks — skip if last hard seek was <2s ago
-      const now = Date.now();
-      if (now - state.lastHardSeekTime < 2000) {
-        console.log(`[Sync] Suppressed hard seek (cooldown, ${now - state.lastHardSeekTime}ms since last)`);
-        setSyncStatus('syncing', smoothedDriftMs);
+    controller.handleSyncPulse({ position, serverTime, isPlaying, hostHardwareLatency }, (activeType, activeEngine) => {
+      if (state.isHost) {
+        activeEngine.resetRate();
+        setSyncStatus('host');
         return;
       }
-      // Zone 3: Hard seek — large drift, instant correction
-      audioEngine.playAt(targetPos, Date.now() + state.clockOffset, state.clockOffset);
-      audioEngine.resetRate();
-      state.offsetHistory = [];
-      state.lastHardSeekTime = now;
-      setSyncStatus('syncing', smoothedDriftMs);
-      console.log(`[Sync] HARD SEEK drift=${smoothedDriftMs}ms`);
-    } else if (absDrift > 150) {
-      // Zone 2: Strong speed nudge ±3% to close medium drifts in ~5 seconds
-      const nudge = smoothedDriftMs > 0 ? 0.97 : 1.03;
-      audioEngine.setRate(nudge);
-      setSyncStatus('syncing', smoothedDriftMs);
-      console.log(`[Sync] SPEED NUDGE ${nudge}x drift=${smoothedDriftMs}ms`);
-    } else if (absDrift > 5) {
-      // Zone 1: Gentle nudge ±1% for small drifts — completely inaudible
-      const nudge = smoothedDriftMs > 0 ? 0.99 : 1.01;
-      audioEngine.setRate(nudge);
-      setSyncStatus('synced', smoothedDriftMs);
-    } else {
-      // Zone 0: Perfect lockstep — reset to 1.0x
-      audioEngine.resetRate();
-      setSyncStatus('synced', smoothedDriftMs);
-    }
+
+      const nowServer = Date.now() + state.clockOffset;
+      const elapsedSincePulse = (nowServer - serverTime) / 1000;
+      const userManualOffsetSec = state.audioOffsetMs / 1000;
+
+      // Apply auto-hardware latency compensation only when both endpoints are on WebAudio
+      const autoHwOffsetSec = activeType === 'upload'
+        ? (activeEngine.getHardwareLatency() - (typeof hostHardwareLatency === 'number' ? hostHardwareLatency : 0))
+        : 0;
+
+      const targetPos = position + elapsedSincePulse + autoHwOffsetSec + userManualOffsetSec;
+
+      if (activeType === 'youtube_iframe') {
+        const dur = activeEngine.duration || 0;
+        if (!activeEngine.isPlaying) {
+          if (dur === 0 || targetPos < dur) {
+            activeEngine.playAt(targetPos, Date.now() + state.clockOffset + 50, state.clockOffset);
+            setPlayingVisuals(true);
+            state.roomIsPlaying = true;
+          }
+          return;
+        }
+
+        const curTime = activeEngine.getCurrentTime();
+        const rawDriftMs = Math.round((curTime - targetPos) * 1000);
+        state.offsetHistory.push(rawDriftMs);
+        if (state.offsetHistory.length > 5) state.offsetHistory.shift();
+        const smoothedDriftMs = Math.round(
+          state.offsetHistory.reduce((a, b) => a + b, 0) / state.offsetHistory.length
+        );
+
+        const res = activeEngine.handleDrift(smoothedDriftMs, targetPos, Date.now());
+        if (res.action === 'deadband') {
+          setSyncStatus('synced', smoothedDriftMs);
+        } else if (res.action === 'seek') {
+          state.offsetHistory = [];
+          setSyncStatus('syncing', smoothedDriftMs);
+          console.log(`[IFrame Sync] SEEK drift=${smoothedDriftMs}ms → ${res.targetPos.toFixed(2)}s`);
+        } else if (res.action === 'rate_nudge') {
+          setSyncStatus('syncing', smoothedDriftMs);
+          console.log(`[IFrame Sync] RATE ${res.rate}x drift=${smoothedDriftMs}ms (${res.resetMs}ms)`);
+        } else {
+          setSyncStatus('syncing', smoothedDriftMs);
+        }
+        return;
+      }
+
+      // WebAudio ('upload') sync path
+      if (!activeEngine.duration || !activeEngine.buffer) return;
+
+      if (!activeEngine.isPlaying) {
+        if (targetPos < activeEngine.duration) {
+          console.log(`[Sync] Catching up unsynced guest playback from pulse at targetPos=${targetPos.toFixed(2)}s`);
+          activeEngine.playAt(targetPos, Date.now() + state.clockOffset + 50, state.clockOffset);
+          setPlayingVisuals(true);
+          state.roomIsPlaying = true;
+        }
+        return;
+      }
+
+      const curTime = activeEngine.getCurrentTime();
+      const rawDriftMs = Math.round((curTime - targetPos) * 1000);
+
+      state.offsetHistory.push(rawDriftMs);
+      if (state.offsetHistory.length > 5) state.offsetHistory.shift();
+      const smoothedDriftMs = Math.round(
+        state.offsetHistory.reduce((a, b) => a + b, 0) / state.offsetHistory.length
+      );
+      const absDrift = Math.abs(smoothedDriftMs);
+
+      if (absDrift > 500) {
+        const now = Date.now();
+        if (now - state.lastHardSeekTime < 2000) {
+          console.log(`[Sync] Suppressed hard seek (cooldown, ${now - state.lastHardSeekTime}ms since last)`);
+          setSyncStatus('syncing', smoothedDriftMs);
+          return;
+        }
+        activeEngine.playAt(targetPos, Date.now() + state.clockOffset, state.clockOffset);
+        activeEngine.resetRate();
+        state.offsetHistory = [];
+        state.lastHardSeekTime = now;
+        setSyncStatus('syncing', smoothedDriftMs);
+        console.log(`[Sync] HARD SEEK drift=${smoothedDriftMs}ms`);
+      } else if (absDrift > 150) {
+        const nudge = smoothedDriftMs > 0 ? 0.97 : 1.03;
+        activeEngine.setRate(nudge);
+        setSyncStatus('syncing', smoothedDriftMs);
+        console.log(`[Sync] SPEED NUDGE ${nudge}x drift=${smoothedDriftMs}ms`);
+      } else if (absDrift > 5) {
+        const nudge = smoothedDriftMs > 0 ? 0.99 : 1.01;
+        activeEngine.setRate(nudge);
+        setSyncStatus('synced', smoothedDriftMs);
+      } else {
+        activeEngine.resetRate();
+        setSyncStatus('synced', smoothedDriftMs);
+      }
+    });
   });
 }
 
@@ -1068,7 +1274,7 @@ function connectSocket() {
 // ─── Synchronized Playback ───────────────────────────────────────────────────
 function schedulePlay(position, playAt) {
   clearTimeout(state.sync.playTimeout);
-  audioEngine.playAt(position, playAt, state.clockOffset);
+  controller.playAt(position, playAt, state.clockOffset);
   setPlayingVisuals(true);
 }
 
@@ -1126,9 +1332,64 @@ function updateMediaSession(trackName, thumbnail = null) {
   } catch (_) {}
 }
 
+// ─── Load YouTube IFrame Track ────────────────────────────────────────────────
+async function loadYouTubeTrack(videoId, trackName, startPos = 0, onReadyCallback = null, thumbnail = null, trackKey = null, autoPlay = false) {
+  clearTimeout(state.sync.playTimeout);
+  clearInterval(state.progressInterval);
+  const gen = controller.switchEngine('youtube_iframe');
+  setPlayingVisuals(autoPlay);
+  state.sync.active = false;
+  state.duration = 0;
+
+  hostPrompt.classList.add('hidden');
+  guestWaiting.classList.add('hidden');
+  playerCard.classList.remove('hidden');
+  controlsBar.classList.remove('hidden');
+  displayTrack.textContent = trackName || videoId;
+  displayDuration.textContent = '0:00';
+  displayCurrent.textContent = fmt(startPos);
+  scrubFill.style.width = '0%';
+
+  state.currentThumbnail = thumbnail || `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`;
+  updateAmbientAura(null);
+  updateMediaSession(trackName, state.currentThumbnail);
+
+  try {
+    opProgressWrap.classList.remove('hidden');
+    opProgressBar.style.width = '40%';
+    opProgressLabel.textContent = 'Loading YouTube player…';
+
+    const dur = await iframeAdapter.loadTrack(videoId, trackKey, {
+      autoPlay,
+      startPos,
+      generation: gen
+    });
+    if (gen !== controller.loadGeneration) return;
+
+    if (dur > 0) {
+      state.duration = dur;
+      displayDuration.textContent = fmt(dur);
+    }
+    startProgressLoop();
+    opProgressBar.style.width = '100%';
+    setTimeout(() => opProgressWrap.classList.add('hidden'), 350);
+    if (onReadyCallback) onReadyCallback();
+    setTimeout(triggerSmartPreload, 2000);
+  } catch (err) {
+    if (gen !== controller.loadGeneration) return;
+    opProgressWrap.classList.add('hidden');
+    console.error('[YouTube IFrame Load Error]', err);
+    showYouTubeErrorUI(err.message || 'Could not load YouTube IFrame Player API.', {
+      showSkip: state.isHost && state.playlist && state.currentTrackIndex + 1 < state.playlist.length
+    });
+  }
+}
+
 // ─── Load audio ───────────────────────────────────────────────────────────────
 async function loadAudio(url, trackName, startPos = 0, onReadyCallback = null, thumbnail = null, trackKey = null) {
   clearTimeout(state.sync.playTimeout);
+  clearInterval(state.progressInterval);
+  const gen = controller.switchEngine('upload');
   audioEngine.pause();
   setPlayingVisuals(false);
   state.sync.active = false;
@@ -1162,6 +1423,7 @@ async function loadAudio(url, trackName, startPos = 0, onReadyCallback = null, t
     opProgressLabel.textContent = 'Buffering audio…';
 
     const onProgress = (pct, receivedBytes, totalBytes) => {
+      if (gen !== controller.loadGeneration) return;
       opProgressWrap.classList.remove('hidden');
       opProgressBar.style.width = pct + '%';
       const mbReceived = (receivedBytes / (1024 * 1024)).toFixed(1);
@@ -1170,6 +1432,7 @@ async function loadAudio(url, trackName, startPos = 0, onReadyCallback = null, t
     };
 
     const dur = await audioEngine.loadTrack(url, trackKey, onProgress);
+    if (gen !== controller.loadGeneration) return;
     opProgressLabel.textContent = '⚡ Decoding audio buffer…';
     opProgressBar.style.width = '100%';
 
@@ -1178,7 +1441,7 @@ async function loadAudio(url, trackName, startPos = 0, onReadyCallback = null, t
     audioEngine.startPosition = startPos;
     startProgressLoop();
     setTimeout(() => {
-      opProgressWrap.classList.add('hidden');
+      if (gen === controller.loadGeneration) opProgressWrap.classList.add('hidden');
     }, 500);
     showToast(`🎵 "${trackName}" ready`);
     if (onReadyCallback) onReadyCallback();
@@ -1186,6 +1449,7 @@ async function loadAudio(url, trackName, startPos = 0, onReadyCallback = null, t
     // Smart Background Pre-Fetching: Queue next track in background after 2 seconds
     setTimeout(triggerSmartPreload, 2000);
   } catch (err) {
+    if (gen !== controller.loadGeneration) return;
     opProgressWrap.classList.add('hidden');
     console.error('[WebAudio Load Error]', err);
     showToast('❌ Failed to load audio: ' + err.message);
@@ -1198,10 +1462,10 @@ function triggerSmartPreload() {
   const nextIdx = state.currentTrackIndex + 1;
   if (nextIdx >= state.playlist.length) return;
   const nextTrack = state.playlist[nextIdx];
-  if (!nextTrack) return;
+  if (!nextTrack || nextTrack.sourceType === 'youtube_iframe' || nextTrack.videoId) return;
 
-  const nextTrackKey = `${state.roomId}_${nextIdx}_${nextTrack.trackName}`;
-  const nextUrl = `/audio/${state.roomId}?idx=${nextIdx}&t=${encodeURIComponent(nextTrackKey)}`;
+  const nextTrackKey = `${state.roomId}_${nextIdx}_upload_${nextTrack.trackName}`;
+  const nextUrl = `/audio/${state.roomId}?idx=${nextIdx}&t=${encodeURIComponent(nextTrack.id || nextTrackKey)}`;
 
   console.log(`[Smart Preload] Pre-fetching next track in queue: "${nextTrack.trackName}"`);
   audioEngine.preloadTrack(nextUrl, nextTrackKey);
@@ -1219,29 +1483,34 @@ function startProgressLoop() {
   clearInterval(state.progressInterval);
   hostPulseCounter = 0; // reset counter so first pulse fires immediately
   state.progressInterval = setInterval(() => {
-    if (state.isSeeking || !audioEngine.duration) return;
-    const curTime = audioEngine.getCurrentTime();
-    const pct = (curTime / audioEngine.duration) * 100;
-    scrubFill.style.width = pct + '%';
+    if (state.isSeeking || !controller.activeEngine) return;
+    const dur = controller.getDuration();
+    const curTime = controller.getCurrentTime();
+    if (dur > 0) {
+      state.duration = dur;
+      displayDuration.textContent = fmt(dur);
+      const pct = Math.max(0, Math.min(100, (curTime / dur) * 100));
+      scrubFill.style.width = pct + '%';
+
+      // Smart Background Pre-Buffering: Silently preload next uploaded track
+      if (state.playlist && state.currentTrackIndex + 1 < state.playlist.length && (pct >= 30 || (dur - curTime <= 45))) {
+        triggerSmartPreload();
+      }
+    }
     displayCurrent.textContent = fmt(curTime);
 
-    // Smart Background Pre-Buffering: Silently preload next track as early as 30% progress or 45s left
-    if (state.playlist && state.currentTrackIndex + 1 < state.playlist.length && (pct >= 30 || (audioEngine.duration - curTime <= 45))) {
-      triggerSmartPreload();
-    }
+    const activePlaying = Boolean(controller.activeEngine.isPlaying);
+    const activeHwLatency = (controller.activeType === 'upload' && typeof controller.activeEngine.getHardwareLatency === 'function')
+      ? controller.activeEngine.getHardwareLatency()
+      : 0;
 
-    // Host emits real-time position pulse at an adaptive rate:
-    //   • 500ms  when tab is visible  → tightest possible sync for listeners
-    //   • 2000ms when tab is hidden   → battery/CPU friendly; server fallback heartbeat covers the gap
-    // serverTime = current server epoch: Date.now() + clockOffset
-    // hardwareLatency = host device speaker hardware output latency (seconds)
-    if (state.isHost && audioEngine.isPlaying && state.socket) {
+    if (state.isHost && activePlaying && controller.isReady() && state.socket) {
       hostPulseCounter++;
       if (hostPulseCounter % getHostPulseEvery() === 0) {
         state.socket.emit('host-pulse', {
           position: curTime,
           serverTime: Date.now() + state.clockOffset,
-          hardwareLatency: audioEngine.getHardwareLatency()
+          hardwareLatency: activeHwLatency
         });
         hostPulseCounter = 0; // prevent unbounded growth
       }
@@ -1261,8 +1530,8 @@ function setControlsEnabled(enabled) {
 }
 
 btnPlayPause.addEventListener('click', () => {
-  if (!state.isHost || !audioEngine.buffer) return;
-  const pos = audioEngine.getCurrentTime();
+  if (!state.isHost || !controller.isReady()) return;
+  const pos = controller.getCurrentTime();
   // Use server-authoritative state — never read DOM classes
   if (!state.roomIsPlaying) {
     state.socket.emit('play', { position: pos });
@@ -1272,27 +1541,29 @@ btnPlayPause.addEventListener('click', () => {
 });
 
 btnSeekBack.addEventListener('click', () => {
-  if (!state.isHost) return;
-  const pos = Math.max(0, audioEngine.getCurrentTime() - 10);
+  if (!state.isHost || !controller.activeEngine) return;
+  const pos = Math.max(0, controller.getCurrentTime() - 10);
   state.socket.emit('seek', { position: pos });
 });
 
 btnSeekFwd.addEventListener('click', () => {
-  if (!state.isHost) return;
-  const pos = Math.min(audioEngine.duration || 0, audioEngine.getCurrentTime() + 10);
+  if (!state.isHost || !controller.activeEngine) return;
+  const dur = controller.getDuration() || state.duration || 0;
+  const pos = dur > 0 ? Math.min(dur, controller.getCurrentTime() + 10) : controller.getCurrentTime() + 10;
   state.socket.emit('seek', { position: pos });
 });
 
 function toggleMute() {
   state.isMuted = !state.isMuted;
   if (state.isMuted) {
-    state.previousVolume = audioEngine.volume || 1;
-    audioEngine.setVolume(0);
+    state.previousVolume = state.volume || audioEngine.volume || 1;
+    controller.setVolume(0);
     if (volumeSlider) volumeSlider.value = 0;
     btnMute?.classList.add('muted');
   } else {
     const restoredVol = state.previousVolume > 0 ? state.previousVolume : 1;
-    audioEngine.setVolume(restoredVol);
+    state.volume = restoredVol;
+    controller.setVolume(restoredVol);
     if (volumeSlider) volumeSlider.value = restoredVol;
     btnMute?.classList.remove('muted');
     try { localStorage.setItem('syncplay_volume', String(restoredVol)); } catch (_) {}
@@ -1312,7 +1583,8 @@ if (volumeSlider) {
 
   volumeSlider.addEventListener('input', () => {
     const v = parseFloat(volumeSlider.value);
-    audioEngine.setVolume(v);
+    state.volume = v;
+    controller.setVolume(v);
     if (v > 0 && state.isMuted) {
       state.isMuted = false;
       btnMute?.classList.remove('muted');
@@ -1327,10 +1599,10 @@ let scrubbing = false;
 let isPlayingBeforeScrub = false;
 
 function startScrub(e) {
-  if (!state.isHost || !audioEngine.duration) return;
+  if (!state.isHost || !controller.getDuration()) return;
   scrubbing = true;
   state.isSeeking = true;
-  isPlayingBeforeScrub = audioEngine.isPlaying;
+  isPlayingBeforeScrub = Boolean(controller.activeEngine?.isPlaying);
   doScrub(getEventPos(e));
 }
 function moveScrub(e) {
@@ -1361,11 +1633,12 @@ document.addEventListener('touchend',   endScrub);
 
 function getScrubPos(e) {
   const r = scrubTrack.getBoundingClientRect();
-  return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * (audioEngine.duration || 0);
+  return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * (controller.getDuration() || 0);
 }
 function doScrub(e) {
+  const dur = controller.getDuration();
   const pos = getScrubPos(e);
-  const pct = audioEngine.duration ? (pos / audioEngine.duration) * 100 : 0;  // ← use audioEngine.duration
+  const pct = dur ? (pos / dur) * 100 : 0;
   scrubFill.style.width = pct + '%';
   displayCurrent.textContent = fmt(pos);
 }
@@ -1392,7 +1665,7 @@ if (offsetSlider && offsetDisplay) {
   });
 }
 
-audioEngine.onEnded = () => {
+function advanceToNextTrack() {
   setPlayingVisuals(false);
   state.roomIsPlaying = false;
   if (state.isHost && state.playlist && state.currentTrackIndex + 1 < state.playlist.length) {
@@ -1400,7 +1673,27 @@ audioEngine.onEnded = () => {
     showToast(`⏭ Playing next track: "${state.playlist[nextIdx].trackName}"`);
     state.socket.emit('select-track', { index: nextIdx, autoPlay: true });
   }
+}
+
+audioEngine.onEnded = () => {
+  controller.handleActiveEnded(audioEngine, controller.loadGeneration, advanceToNextTrack);
 };
+
+iframeAdapter.onEnded = (gen) => {
+  controller.handleActiveEnded(iframeAdapter, gen, advanceToNextTrack);
+};
+
+btnYtSwitchUpload?.addEventListener('click', () => {
+  tabFile?.click();
+  clearYouTubeErrorUI();
+});
+
+btnYtSkipNext?.addEventListener('click', () => {
+  if (state.isHost && state.playlist && state.currentTrackIndex + 1 < state.playlist.length) {
+    clearYouTubeErrorUI();
+    state.socket?.emit('select-track', { index: state.currentTrackIndex + 1, autoPlay: true });
+  }
+});
 
 
 
@@ -1441,12 +1734,20 @@ tabFile.addEventListener('click', () => {
 btnLoadYt.addEventListener('click', submitYtUrl);
 inputYtUrl.addEventListener('keydown', e => { if (e.key === 'Enter') submitYtUrl(); });
 
+function applySearchAvailabilityUI() {
+  if (!inputYtUrl) return;
+  if (state.searchAvailable === false) {
+    inputYtUrl.placeholder = 'Paste a YouTube link (youtube.com / youtu.be)';
+    ytSearchResults?.classList.add('hidden');
+  } else {
+    inputYtUrl.placeholder = 'Search song title (e.g. Zara Sa) or paste YouTube URL';
+  }
+}
+
 async function submitYtUrl() {
   let url = inputYtUrl.value.trim();
   if (!url) { showErr(ytError, 'Please enter a song title or YouTube link.'); return; }
-  clearTimeout(ytError._errTimer);
-  ytError._errTimer = null;
-  ytError.classList.add('hidden');
+  clearYouTubeErrorUI();
   ytSearchResults?.classList.add('hidden');
 
   if (!state.roomId) {
@@ -1459,9 +1760,16 @@ async function submitYtUrl() {
     url = 'https://' + url;
   }
 
-  // If input is NOT a direct URL and NOT an 11-char ID, automatically search YouTube and select top match
+  // If input is NOT a direct URL and NOT an 11-char ID, search YouTube (when enabled)
   const isDirect = url.startsWith('http://') || url.startsWith('https://') || /^[a-zA-Z0-9_-]{11}$/.test(url);
   if (!isDirect) {
+    if (state.searchAvailable === false) {
+      showErr(ytError, 'Search is unavailable without YOUTUBE_API_KEY. Paste a direct YouTube URL or switch to Upload File.', 0);
+      ytErrorActions?.classList.remove('hidden');
+      btnYtSkipNext?.classList.add('hidden');
+      return;
+    }
+
     opProgressWrap.classList.remove('hidden');
     opProgressBar.style.width = '10%';
     opProgressLabel.textContent = `Searching YouTube for "${url}"…`;
@@ -1471,6 +1779,16 @@ async function submitYtUrl() {
       const searchRes = await fetch(`/api/search?q=${encodeURIComponent(url)}`);
       if (searchRes.ok) {
         const searchData = await searchRes.json();
+        if (searchData.searchAvailable === false) {
+          state.searchAvailable = false;
+          applySearchAvailabilityUI();
+          showErr(ytError, searchData.reason || 'Search requires YOUTUBE_API_KEY. Paste a direct YouTube URL or upload an audio file.', 0);
+          ytErrorActions?.classList.remove('hidden');
+          btnYtSkipNext?.classList.add('hidden');
+          opProgressWrap.classList.add('hidden');
+          btnLoadYt.disabled = false;
+          return;
+        }
         if (searchData.results && searchData.results.length > 0) {
           const topMatch = searchData.results[0];
           url = topMatch.url;
@@ -1487,12 +1805,13 @@ async function submitYtUrl() {
 
   // Show loading state immediately
   opProgressWrap.classList.remove('hidden');
-  opProgressBar.style.width = '15%';
-  opProgressLabel.textContent = 'Connecting to audio stream…';
+  opProgressBar.style.width = '25%';
+  opProgressLabel.textContent = state.playbackMode === 'cloud_safe' ? 'Adding YouTube track…' : 'Connecting to audio stream…';
   btnLoadYt.disabled = true;
 
   try {
-    const res = await fetch(`/download/${state.roomId}`, {
+    const endpoint = state.playbackMode === 'cloud_safe' ? `/room/${state.roomId}/youtube` : `/download/${state.roomId}`;
+    const res = await fetch(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json'
@@ -1515,6 +1834,11 @@ async function submitYtUrl() {
       showErr(ytError, errMsg);
       opProgressWrap.classList.add('hidden');
       return;
+    }
+
+    if (data && data.mode === 'youtube_iframe') {
+      opProgressBar.style.width = '100%';
+      setTimeout(() => opProgressWrap.classList.add('hidden'), 350);
     }
     // Further progress comes via socket events
   } catch (err) {
@@ -1539,6 +1863,10 @@ let searchDebounceTimer = null;
   inputYtUrl?.addEventListener(evt, e => {
     if (e.key === 'Enter') return;
     clearTimeout(searchDebounceTimer);
+    if (state.searchAvailable === false) {
+      ytSearchResults?.classList.add('hidden');
+      return;
+    }
     const val = (inputYtUrl.value || '').trim();
 
     // If input looks like a URL or video ID, hide search suggestions
@@ -1558,6 +1886,11 @@ let searchDebounceTimer = null;
         const res = await fetch(`/api/search?q=${encodeURIComponent(val)}`);
         if (!res.ok) return;
         const data = await res.json();
+        if (data && data.searchAvailable === false) {
+          state.searchAvailable = false;
+          applySearchAvailabilityUI();
+          return;
+        }
         if (!data || !data.results || data.results.length === 0) {
           ytSearchResults?.classList.add('hidden');
           return;
@@ -1575,10 +1908,10 @@ function renderSearchResults(results) {
     const row = document.createElement('div');
     row.className = 'search-item';
     row.innerHTML = `
-      <img src="${item.thumbnail}" class="search-thumb" alt="" loading="lazy" />
+      <img src="${esc(item.thumbnail || '')}" class="search-thumb" alt="" loading="lazy" />
       <div class="search-info">
-        <span class="search-title">${escapeHtml(item.title)}</span>
-        <span class="search-dur">${item.duration ? `⏱ ${item.duration}` : 'YouTube Video'}</span>
+        <span class="search-title">${esc(item.title || '')}</span>
+        <span class="search-dur">${item.duration ? `⏱ ${esc(item.duration)}` : 'YouTube Video'}</span>
       </div>
       <button class="btn-add-search" type="button">+ Queue</button>
     `;
@@ -1782,12 +2115,14 @@ function renderPlaylist(playlist, currentIndex) {
     const iconHtml = track.thumbnail
       ? `<img src="${esc(track.thumbnail)}" class="playlist-thumb" alt="art" loading="lazy" />`
       : `<div class="playlist-icon">${isCurrent ? '▶' : (idx + 1)}</div>`;
+    const isYt = track.sourceType === 'youtube_iframe' || Boolean(track.videoId);
+    const sourceBadge = `<span class="playlist-source-badge ${isYt ? 'yt' : 'file'}">${isYt ? 'YT' : 'FILE'}</span>`;
 
     li.innerHTML = `
       ${iconHtml}
       <div class="playlist-meta">
         <span class="playlist-title">${esc(track.trackName)}</span>
-        <span class="playlist-by">Added by ${esc(track.addedBy || 'Someone')}</span>
+        <span class="playlist-by">Added by ${esc(track.addedBy || 'Someone')}${sourceBadge}</span>
       </div>
       ${delBtnHtml}
     `;
@@ -1833,7 +2168,43 @@ function sanitizeUserName(name, fallback = 'Guest') {
   return clean || fallback;
 }
 
+btnRecreateRoom?.addEventListener('click', async () => {
+  const queueToRestore = [...(state.lastLostRoomPlaylist || [])];
+  if (queueToRestore.length === 0) return;
+  btnRecreateRoom.classList.add('hidden');
+  clearTimeout(landingError._errTimer);
+  landingError.classList.add('hidden');
+
+  const name = sanitizeUserName(state.myName || inputCreateName.value, 'Host');
+  if (!state.socket || !state.socket.connected) {
+    connectSocket();
+    if (!state.clockOffset) await syncClock();
+  }
+  state.myName = name;
+  state.socket.emit('create-room', { userName: name, userToken: getUserToken() }, async res => {
+    if (res.error) { showErr(landingError, res.error); return; }
+    enterRoom(res.room, true);
+    state.lastLostRoomPlaylist = [];
+    for (const track of queueToRestore) {
+      if (!track.videoId) continue;
+      try {
+        await fetch(`/room/${res.room.id}/youtube`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            url: track.videoId,
+            title: track.trackName,
+            userName: name
+          })
+        });
+      } catch (_) {}
+    }
+    showToast(`🔁 Restored ${queueToRestore.length} YouTube track(s)`);
+  });
+});
+
 btnCreate.addEventListener('click', async () => {
+  btnRecreateRoom?.classList.add('hidden');
   const name = sanitizeUserName(inputCreateName.value, 'Host');
   inputCreateName.value = name;
   if (!state.socket || !state.socket.connected) {
@@ -1848,6 +2219,7 @@ btnCreate.addEventListener('click', async () => {
 });
 
 btnJoin.addEventListener('click', async () => {
+  btnRecreateRoom?.classList.add('hidden');
   const name = sanitizeUserName(inputJoinName.value, 'Guest');
   inputJoinName.value = name;
   const code = inputRoomCode.value.trim().toUpperCase();
@@ -1896,17 +2268,63 @@ function enterRoom(roomData, isHost) {
     renderPlaylist(roomData.playlist, roomData.currentTrackIndex);
   }
 
+  if (roomData.playbackMode) {
+    state.playbackMode = roomData.playbackMode;
+  }
+
   loadPanel.classList.remove('hidden');
 
-  if (roomData.hasAudio) {
+  const hasTrack = Boolean(roomData.hasTrack || roomData.hasAudio);
+  if (hasTrack) {
     const wasPlaying = roomData.isPlaying;
     const joinedAt = roomData.joinedAt || Date.now();      // server epoch when we joined
     const snapshotPos = roomData.position;                  // server's live position at join time
     const idx = roomData.currentTrackIndex !== undefined ? roomData.currentTrackIndex : 0;
     const currentTrack = (roomData.playlist && roomData.playlist[idx]) || null;
+    const sourceType = roomData.sourceType || currentTrack?.sourceType || (roomData.videoId || currentTrack?.videoId ? 'youtube_iframe' : 'upload');
+    const videoId = roomData.videoId || currentTrack?.videoId || null;
     const trackThumb = roomData.thumbnail || currentTrack?.thumbnail || null;
-    const trackKey = `${roomData.id}_${idx}_${roomData.trackName}`;
-    const audioUrl = `/audio/${roomData.id}?idx=${idx}&t=${encodeURIComponent(trackKey)}`;
+    const trackKey = `${roomData.id}_${idx}_${sourceType}_${videoId || roomData.trackName}`;
+    const audioUrl = roomData.audioUrl || `/audio/${roomData.id}?idx=${idx}&t=${encodeURIComponent(currentTrack?.id || trackKey)}`;
+
+    if (sourceType === 'youtube_iframe' && videoId) {
+      // Seamless Silent Reconnection for active YouTube IFrame player
+      if (iframeAdapter.currentTrackKey === trackKey && iframeAdapter.isReady && !iframeAdapter.errorBlocked) {
+        console.log('[enterRoom] Silent seamless reconnect: YouTube IFrame already active');
+        controller.activeType = 'youtube_iframe';
+        controller.activeEngine = iframeAdapter;
+        iframeAdapter.active = true;
+        displayTrack.textContent = roomData.trackName || videoId;
+        if (iframeAdapter.duration > 0) displayDuration.textContent = fmt(iframeAdapter.duration);
+        playerCard.classList.remove('hidden');
+        playerCard.classList.add('is-iframe');
+        ytPlayerWrap?.classList.remove('hidden');
+        albumArtWrap?.classList.add('hidden');
+        controlsBar.classList.remove('hidden');
+        setPlayingVisuals(wasPlaying);
+
+        if (wasPlaying) {
+          const decodeElapsedSec = (Date.now() + state.clockOffset - joinedAt) / 1000;
+          const livePos = Math.max(0, snapshotPos + decodeElapsedSec);
+          if (!iframeAdapter.isPlaying || Math.abs(iframeAdapter.getCurrentTime() - livePos) > 0.6) {
+            schedulePlay(livePos, Date.now() + state.clockOffset + 150);
+          }
+        } else if (iframeAdapter.isPlaying) {
+          iframeAdapter.pause();
+          setPlayingVisuals(false);
+        }
+        return;
+      }
+
+      loadYouTubeTrack(videoId, roomData.trackName, 0, () => {
+        if (wasPlaying) {
+          const decodeElapsedSec = (Date.now() + state.clockOffset - joinedAt) / 1000;
+          const livePos = Math.max(0, snapshotPos + decodeElapsedSec);
+          schedulePlay(livePos, Date.now() + state.clockOffset + 250);
+        }
+      }, trackThumb, trackKey, wasPlaying);
+      return;
+    }
 
     // Seamless Silent Reconnection: if current track buffer is ALREADY active in memory, do not pause or reload
     if (audioEngine.currentTrackKey === trackKey && audioEngine.buffer) {
@@ -1985,7 +2403,14 @@ btnShareRoom?.addEventListener('click', () => {
 });
 
 btnLeave.addEventListener('click', () => {
-  audioEngine.stop();
+  controller.teardownAll();
+  if (visualizerAnimFrame) {
+    cancelAnimationFrame(visualizerAnimFrame);
+    visualizerAnimFrame = null;
+  }
+  state.iframeUnlockMode = null;
+  updateGlobalUnlockBanner();
+  clearYouTubeErrorUI();
   clearTimeout(state.sync.playTimeout);
   clearInterval(state.progressInterval);
   clearInterval(state.driftInterval);
@@ -2001,6 +2426,10 @@ btnLeave.addEventListener('click', () => {
 
   // Reset UI
   playerCard.classList.add('hidden');
+  playerCard.classList.remove('is-iframe');
+  ytPlayerWrap?.classList.add('hidden');
+  albumArtWrap?.classList.remove('hidden');
+  artBars?.classList.remove('hidden');
   controlsBar.classList.add('hidden');
   hostPrompt.classList.remove('hidden');
   guestWaiting.classList.add('hidden');
@@ -2043,6 +2472,16 @@ if (bannerEl) {
   bannerEl.addEventListener('click', e => {
     e.stopPropagation();
     audioEngine.unlock();
+    if (controller.activeType === 'youtube_iframe') {
+      let catchupPos = null;
+      if (state.lastSyncServerTime > 0) {
+        const elapsed = Math.max(0, (Date.now() + state.clockOffset - state.lastSyncServerTime) / 1000);
+        catchupPos = state.lastSyncTargetPos + elapsed + (state.audioOffsetMs / 1000);
+      }
+      iframeAdapter.unlockAndCatchUp(catchupPos);
+      state.iframeUnlockMode = null;
+    }
+    updateGlobalUnlockBanner();
   });
 }
 
@@ -2285,18 +2724,18 @@ document.addEventListener('visibilitychange', () => {
     // Restart the progress loop so the host-pulse rate immediately switches
     // from the background cadence (2000ms) to the foreground cadence (500ms).
     // Also resets hostPulseCounter so the first pulse fires on the very next tick.
-    if (audioEngine.buffer && audioEngine.duration) {
+    if (controller.isReady()) {
       console.log('[Visibility] Restarting progress loop at foreground pulse rate (500ms).');
       startProgressLoop();
     }
 
     // If we are in a room and playing, check if playback needs realignment
-    if (state.roomId && state.roomIsPlaying && audioEngine.buffer) {
+    if (state.roomId && state.roomIsPlaying && controller.isReady()) {
       // Give clock sync a moment to settle, then check drift
       setTimeout(() => {
-        if (!audioEngine.isPlaying && audioEngine.buffer && state.roomIsPlaying) {
+        if (!controller.activeEngine?.isPlaying && controller.isReady() && state.roomIsPlaying) {
           // Audio stopped while backgrounded — the next sync-pulse will catch us up
-          console.log('[Visibility] Audio stopped in background. Waiting for sync-pulse to resume.');
+          console.log('[Visibility] Playback stopped in background. Waiting for sync-pulse to resume.');
         }
       }, 500);
     }

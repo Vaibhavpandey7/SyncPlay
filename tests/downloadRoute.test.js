@@ -20,6 +20,7 @@ const {
   rooms,
   startServer,
   setDownloaderOverrides,
+  setPlaybackMode,
   shutdown
 } = require('../server');
 
@@ -91,6 +92,7 @@ describe('HTTP download & audio routes (server.js)', () => {
   before(async () => {
     origCookiesEnv = process.env.YOUTUBE_COOKIES;
     delete process.env.YOUTUBE_COOKIES;
+    setPlaybackMode('legacy');
 
     assert.equal(typeof app.locals.downloader?.downloadAudio, 'function');
     assert.equal(typeof app.locals.downloader?.findCached, 'function');
@@ -104,6 +106,7 @@ describe('HTTP download & audio routes (server.js)', () => {
 
   after(async () => {
     setDownloaderOverrides(null);
+    setPlaybackMode(null);
     if (origCookiesEnv !== undefined) {
       process.env.YOUTUBE_COOKIES = origCookiesEnv;
     } else {

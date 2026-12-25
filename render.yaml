@@ -9,3 +9,8 @@ services:
     envVars:
       - key: PORT
         value: 3000
+      - key: PLAYBACK_MODE
+        value: cloud_safe
+      # Optional: enable YouTube Data API v3 search (videoEmbeddable=true)
+      # - key: YOUTUBE_API_KEY
+      #   sync: false

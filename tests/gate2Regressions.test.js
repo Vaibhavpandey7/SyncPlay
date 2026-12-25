@@ -13,6 +13,7 @@ const {
   rooms,
   startServer,
   setDownloaderOverrides,
+  setPlaybackMode,
   shutdown
 } = require('../server');
 
@@ -69,12 +70,14 @@ describe('Gate 2 regression tests for uncovered edge-case bugs', () => {
     let emittedEvents = [];
 
     before(async () => {
+      setPlaybackMode('legacy');
       await startServer(0, '127.0.0.1');
       baseUrl = `http://127.0.0.1:${server.address().port}`;
     });
 
     after(async () => {
       setDownloaderOverrides(null);
+      setPlaybackMode(null);
       await shutdown();
     });
 

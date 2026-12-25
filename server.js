@@ -46,8 +46,32 @@ const PORT = process.env.PORT || 3000;
 const SYNC_DELAY = 600; // ms — buffering cushion for high-precision WebAudio alignment
 const MAX_ROOM = 4;
 const RECONNECT_GRACE_MS = 60000; // 60-second grace window for seamless user reconnection
+const VALID_PLAYBACK_MODES = new Set(['cloud_safe', 'hybrid', 'legacy']);
 const UPLOADS = path.join(__dirname, 'uploads');
 const CACHE = path.join(__dirname, 'cache');
+
+function getPlaybackMode() {
+  const raw = app.locals.playbackMode || process.env.PLAYBACK_MODE || 'cloud_safe';
+  const normalized = String(raw).trim().toLowerCase();
+  return VALID_PLAYBACK_MODES.has(normalized) ? normalized : 'cloud_safe';
+}
+
+function isSearchAvailable() {
+  if (getPlaybackMode() === 'cloud_safe') {
+    return Boolean(process.env.YOUTUBE_API_KEY && process.env.YOUTUBE_API_KEY.trim());
+  }
+  return true;
+}
+
+function getMaxUploadsDiskBytes() {
+  const mb = parseFloat(process.env.MAX_UPLOADS_DISK_MB || '250');
+  const safeMb = Number.isFinite(mb) && mb > 0 ? mb : 250;
+  return Math.floor(safeMb * 1024 * 1024);
+}
+
+function getFetchFn() {
+  return typeof app.locals.fetchFn === 'function' ? app.locals.fetchFn : fetch;
+}
 
 [UPLOADS, CACHE].forEach(d => { if (!fs.existsSync(d)) fs.mkdirSync(d); });
 
@@ -98,8 +122,9 @@ function makeRoom(id, hostSocketId, hostName, hostToken) {
     creatorToken: token,
     hostId: hostSocketId,
     hostToken: token,
-    playlist: [],          // array of { id, trackName, audioFile, addedBy, thumbnail }
+    playlist: [],          // array of { id, sourceType, videoId, audioFile, trackName, addedBy, thumbnail }
     currentTrackIndex: -1,
+    sourceType: null, videoId: null,
     audioFile: null, trackName: null, thumbnail: null,
     isPlaying: false, position: 0,
     serverTimeAtUpdate: Date.now(),
@@ -113,14 +138,47 @@ function makeRoom(id, hostSocketId, hostName, hostToken) {
   };
 }
 
+function resolveTrackSourceType(track) {
+  if (!track) return null;
+  if (track.sourceType === 'youtube_iframe' || track.sourceType === 'upload') {
+    return track.sourceType;
+  }
+  return track.videoId ? 'youtube_iframe' : 'upload';
+}
+
+function sanitizeTrackForClient(track) {
+  if (!track) return null;
+  const sourceType = resolveTrackSourceType(track);
+  return {
+    id: track.id,
+    sourceType,
+    videoId: sourceType === 'youtube_iframe' ? (track.videoId || null) : null,
+    trackName: track.trackName,
+    thumbnail: track.thumbnail || null,
+    addedBy: track.addedBy || 'Someone'
+  };
+}
+
+function sanitizePlaylist(playlist) {
+  if (!Array.isArray(playlist)) return [];
+  return playlist.map(sanitizeTrackForClient).filter(Boolean);
+}
+
 function publicRoom(room) {
+  const sourceType = room.sourceType || (room.videoId ? 'youtube_iframe' : (room.audioFile ? 'upload' : null));
+  const hasTrack = !!(room.audioFile || room.videoId);
   return {
     id: room.id,
-    playlist: room.playlist,
+    playlist: sanitizePlaylist(room.playlist),
     currentTrackIndex: room.currentTrackIndex,
+    sourceType,
+    videoId: sourceType === 'youtube_iframe' ? (room.videoId || null) : null,
+    audioUrl: sourceType === 'upload' ? getAudioUrl(room.id, room) : null,
     trackName: room.trackName,
     thumbnail: room.thumbnail || null,
-    hasAudio: !!room.audioFile,
+    hasTrack,
+    hasAudio: hasTrack,
+    playbackMode: getPlaybackMode(),
     downloading: room.downloading,
     isPlaying: room.isPlaying,
     position: room.position,
@@ -136,16 +194,43 @@ function publicRoom(room) {
   };
 }
 
-function addTrackToRoom(room, trackName, filePath, userName = 'Someone', thumbnail = null) {
-  let idx = room.playlist.findIndex(t => t.audioFile === filePath);
+function addTrackToRoom(room, trackInput, legacyFilePath = null, legacyUserName = 'Someone', legacyThumbnail = null) {
+  const opts = (trackInput && typeof trackInput === 'object')
+    ? trackInput
+    : {
+        trackName: trackInput,
+        sourceType: 'upload',
+        videoId: null,
+        audioFile: legacyFilePath,
+        addedBy: legacyUserName,
+        thumbnail: legacyThumbnail
+      };
+
+  const sourceType = opts.sourceType === 'youtube_iframe' ? 'youtube_iframe' : 'upload';
+  const videoId = sourceType === 'youtube_iframe' ? (opts.videoId || null) : null;
+  const audioFile = sourceType === 'upload' ? (opts.audioFile || null) : null;
+  const trackName = opts.trackName;
+  const userName = sanitizeUserName(opts.addedBy, 'Someone');
+  const thumbnail = opts.thumbnail || null;
+
+  let idx = room.playlist.findIndex(t => {
+    const tType = resolveTrackSourceType(t);
+    if (sourceType === 'youtube_iframe') {
+      return tType === 'youtube_iframe' && t.videoId === videoId;
+    }
+    return tType === 'upload' && audioFile && t.audioFile === audioFile;
+  });
+
   let isNew = false;
   if (idx === -1) {
     const trackObj = {
       id: 'tr_' + Math.random().toString(36).substring(2, 8),
+      sourceType,
+      videoId,
+      audioFile,
       trackName,
-      audioFile: filePath,
       addedBy: userName,
-      thumbnail: thumbnail || null
+      thumbnail
     };
     room.playlist.push(trackObj);
     idx = room.playlist.length - 1;
@@ -153,11 +238,13 @@ function addTrackToRoom(room, trackName, filePath, userName = 'Someone', thumbna
   }
 
   // Activate track immediately ONLY IF room has no active song
-  const activated = (room.currentTrackIndex === -1 || !room.audioFile);
+  const activated = (room.currentTrackIndex === -1 || (!room.audioFile && !room.videoId));
 
   if (activated) {
     room.currentTrackIndex = idx;
-    room.audioFile = filePath;
+    room.sourceType = sourceType;
+    room.videoId = videoId;
+    room.audioFile = audioFile;
     room.trackName = trackName;
     room.thumbnail = thumbnail || (room.playlist[idx] && room.playlist[idx].thumbnail) || null;
     room.isPlaying = false;
@@ -166,11 +253,13 @@ function addTrackToRoom(room, trackName, filePath, userName = 'Someone', thumbna
     room.serverTimeAtUpdate = Date.now();
   }
 
-  return { idx, isNew, activated };
+  return { idx, isNew, activated, track: room.playlist[idx] };
 }
 
-function notifyTrackAdded(roomId, room, trackName, filePath, userName, thumbnail = null) {
-  const { activated } = addTrackToRoom(room, trackName, filePath, userName, thumbnail);
+function notifyTrackAdded(roomId, room, trackInput, legacyFilePath = null, legacyUserName = 'Someone', legacyThumbnail = null) {
+  const { activated, track } = addTrackToRoom(room, trackInput, legacyFilePath, legacyUserName, legacyThumbnail);
+  const trackName = track?.trackName || (typeof trackInput === 'object' ? trackInput.trackName : trackInput);
+  const userName = track?.addedBy || (typeof trackInput === 'object' ? trackInput.addedBy : legacyUserName) || 'Someone';
 
   if (activated) {
     const now = Date.now();
@@ -180,10 +269,12 @@ function notifyTrackAdded(roomId, room, trackName, filePath, userName, thumbnail
     room.playAt = playAt;
 
     io.to(roomId).emit('track-loaded', {
+      sourceType: room.sourceType,
+      videoId: room.sourceType === 'youtube_iframe' ? room.videoId : null,
       trackName,
       thumbnail: room.thumbnail,
-      audioUrl: getAudioUrl(roomId, room),
-      playlist: room.playlist,
+      audioUrl: room.sourceType === 'upload' ? getAudioUrl(roomId, room) : null,
+      playlist: sanitizePlaylist(room.playlist),
       currentTrackIndex: room.currentTrackIndex,
       autoPlay,
       playAt
@@ -191,25 +282,17 @@ function notifyTrackAdded(roomId, room, trackName, filePath, userName, thumbnail
   } else {
     // Add to queue without interrupting current song!
     io.to(roomId).emit('playlist-updated', {
-      playlist: room.playlist,
+      playlist: sanitizePlaylist(room.playlist),
       currentTrackIndex: room.currentTrackIndex,
       addedTrackName: trackName,
       addedBy: userName
     });
   }
+
+  return { activated, track };
 }
 
-function cleanupRoom(roomId) {
-  const room = rooms.get(roomId);
-  if (!room || room.users.size > 0) return;
-
-  rooms.delete(roomId);
-  console.log(`[Room ${roomId}] Deleted`);
-  cleanOrphanFiles();
-}
-
-// Clean up old temporary files in uploads and cache directories (only files older than 24 hours)
-function cleanOrphanFiles() {
+function getActiveUploadPaths() {
   const activeFiles = new Set();
   rooms.forEach(room => {
     room.playlist.forEach(track => {
@@ -218,6 +301,94 @@ function cleanOrphanFiles() {
       }
     });
   });
+  return activeFiles;
+}
+
+function isInsideDir(targetPath, dirPath) {
+  if (!targetPath || !dirPath) return false;
+  const resolvedTarget = path.resolve(targetPath);
+  const resolvedDir = path.resolve(dirPath) + path.sep;
+  return resolvedTarget.startsWith(resolvedDir);
+}
+
+function cleanupRoom(roomId) {
+  const room = rooms.get(roomId);
+  if (!room || room.users.size > 0) return;
+
+  const candidateUploads = room.playlist
+    .filter(track => resolveTrackSourceType(track) === 'upload' && isInsideDir(track.audioFile, UPLOADS))
+    .map(track => path.resolve(track.audioFile));
+
+  rooms.delete(roomId);
+  console.log(`[Room ${roomId}] Deleted`);
+
+  // Immediately unlink unreferenced upload files belonging to the deleted room
+  if (candidateUploads.length > 0) {
+    const activeFiles = getActiveUploadPaths();
+    for (const filePath of candidateUploads) {
+      if (activeFiles.has(filePath)) continue;
+      try {
+        if (fs.existsSync(filePath)) {
+          fs.unlinkSync(filePath);
+          console.log(`[Cleanup] Removed upload from deleted room ${roomId}: ${path.basename(filePath)}`);
+        }
+      } catch (_) {}
+    }
+  }
+
+  cleanOrphanFiles();
+}
+
+function enforceUploadsDiskCap(maxBytes = getMaxUploadsDiskBytes()) {
+  if (!fs.existsSync(UPLOADS)) return { evicted: 0, totalBytes: 0 };
+  const activeFiles = getActiveUploadPaths();
+  let entries = [];
+  let totalBytes = 0;
+
+  try {
+    for (const file of fs.readdirSync(UPLOADS)) {
+      const filePath = path.join(UPLOADS, file);
+      const resolvedPath = path.resolve(filePath);
+      try {
+        const stats = fs.statSync(filePath);
+        if (!stats.isFile()) continue;
+        totalBytes += stats.size;
+        entries.push({
+          file,
+          filePath,
+          resolvedPath,
+          size: stats.size,
+          mtimeMs: stats.mtimeMs,
+          active: activeFiles.has(resolvedPath)
+        });
+      } catch (_) {}
+    }
+  } catch (err) {
+    console.error('[Cleanup Error]', err.message);
+    return { evicted: 0, totalBytes };
+  }
+
+  if (totalBytes <= maxBytes) return { evicted: 0, totalBytes };
+
+  // Evict oldest unreferenced uploads first (LRU by mtimeMs)
+  const evictable = entries.filter(e => !e.active).sort((a, b) => a.mtimeMs - b.mtimeMs);
+  let evicted = 0;
+  for (const item of evictable) {
+    if (totalBytes <= maxBytes) break;
+    try {
+      fs.unlinkSync(item.filePath);
+      totalBytes -= item.size;
+      evicted++;
+      console.log(`[Cleanup] Evicted upload to enforce disk cap: ${item.file}`);
+    } catch (_) {}
+  }
+
+  return { evicted, totalBytes };
+}
+
+// Clean up old temporary files in uploads and cache directories and enforce uploads disk cap
+function cleanOrphanFiles() {
+  const activeFiles = getActiveUploadPaths();
 
   const now = Date.now();
   const MAX_CACHE_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours
@@ -228,6 +399,7 @@ function cleanOrphanFiles() {
     try {
       const files = fs.readdirSync(dir);
       files.forEach(file => {
+        if (dir === CACHE && file === 'titles.json') return;
         const filePath = path.join(dir, file);
         const resolvedPath = path.resolve(filePath);
         if (activeFiles.has(resolvedPath)) return; // Keep files in active use
@@ -246,6 +418,8 @@ function cleanOrphanFiles() {
       console.error('[Cleanup Error]', err.message);
     }
   });
+
+  enforceUploadsDiskCap();
 }
 
 // Run orphan cleanup every 1 hour (do not wipe active cache on boot)
@@ -268,8 +442,9 @@ function saveTitleCache() {
 }
 
 function getAudioUrl(roomId, room) {
+  if (!room || room.sourceType === 'youtube_iframe' || !room.audioFile) return null;
   const track = room.playlist[room.currentTrackIndex];
-  const trackId = track?.id || (room.audioFile ? path.basename(room.audioFile) : 'audio');
+  const trackId = track?.id || path.basename(room.audioFile);
   return `/audio/${roomId}?idx=${room.currentTrackIndex}&t=${encodeURIComponent(trackId)}`;
 }
 
@@ -334,6 +509,7 @@ async function compressAudioIfLarge(filePath) {
     return await new Promise(resolve => {
       const proc = spawn(FFMPEG_BIN, [
         '-y',
+        '-threads', '1',
         '-i', filePath,
         '-vn',
         '-codec:a', 'libmp3lame',
@@ -461,7 +637,12 @@ trackInterval(() => {
 
 // Health check endpoints for Railway / Render container monitors
 app.get(['/health', '/healthz'], (_, res) => res.status(200).send('OK'));
-app.get('/ping', (_, res) => res.status(200).json({ status: 'ok', serverTime: Date.now() }));
+app.get('/ping', (_, res) => res.status(200).json({
+  status: 'ok',
+  serverTime: Date.now(),
+  playbackMode: getPlaybackMode(),
+  searchAvailable: isSearchAvailable()
+}));
 
 app.get(['/api/room/:id', '/room/:id'], (req, res, next) => {
   const acceptsHtml = req.accepts(['json', 'html']) === 'html';
@@ -481,10 +662,85 @@ app.get(['/api/room/:id', '/room/:id'], (req, res, next) => {
 const searchCache = new Map();
 const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000; // 10-minute TTL — stale results are nearly always identical
 
+function parseIsoDuration(iso) {
+  if (!iso || typeof iso !== 'string') return '';
+  const match = iso.match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/);
+  if (!match) return '';
+  const hours = parseInt(match[1] || '0', 10);
+  const mins = parseInt(match[2] || '0', 10);
+  const secs = parseInt(match[3] || '0', 10);
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+async function searchViaYouTubeDataApi(query, apiKey) {
+  const fetchFn = getFetchFn();
+  const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoEmbeddable=true&maxResults=5&q=${encodeURIComponent(query)}&key=${encodeURIComponent(apiKey)}`;
+  const searchRes = await fetchFn(searchUrl, { signal: AbortSignal.timeout(5000) });
+  if (!searchRes.ok) {
+    throw new Error(`YouTube Data API returned HTTP ${searchRes.status}`);
+  }
+  const searchData = await searchRes.json();
+  const items = Array.isArray(searchData?.items) ? searchData.items : [];
+
+  const baseResults = [];
+  for (const item of items) {
+    const id = item?.id?.videoId;
+    const title = item?.snippet?.title;
+    if (!id || !YOUTUBE_ID_REGEX.test(id) || !title) continue;
+    const thumbnail = item?.snippet?.thumbnails?.medium?.url
+      || item?.snippet?.thumbnails?.default?.url
+      || `https://i.ytimg.com/vi/${id}/mqdefault.jpg`;
+    baseResults.push({
+      id,
+      title,
+      duration: '',
+      url: `https://www.youtube.com/watch?v=${id}`,
+      thumbnail
+    });
+  }
+
+  if (baseResults.length === 0) return [];
+
+  // Optional 1-quota-unit duration enrichment
+  try {
+    const ids = baseResults.map(r => r.id).join(',');
+    const detailsUrl = `https://www.googleapis.com/youtube/v3/videos?part=contentDetails&id=${encodeURIComponent(ids)}&key=${encodeURIComponent(apiKey)}`;
+    const detailsRes = await fetchFn(detailsUrl, { signal: AbortSignal.timeout(4000) });
+    if (detailsRes.ok) {
+      const detailsData = await detailsRes.json();
+      const durMap = new Map();
+      for (const item of (detailsData?.items || [])) {
+        if (item?.id && item?.contentDetails?.duration) {
+          durMap.set(item.id, parseIsoDuration(item.contentDetails.duration));
+        }
+      }
+      baseResults.forEach(r => {
+        if (durMap.has(r.id)) r.duration = durMap.get(r.id);
+      });
+    }
+  } catch (_) {}
+
+  return baseResults;
+}
+
 app.get('/api/search', rateLimit(20, 60000), async (req, res) => {
   const query = (req.query.q || '').trim();
+  const mode = getPlaybackMode();
+  const apiKey = (process.env.YOUTUBE_API_KEY || '').trim();
+
+  if (mode === 'cloud_safe' && !apiKey) {
+    return res.json({
+      results: [],
+      searchAvailable: false,
+      reason: 'Search requires YOUTUBE_API_KEY; paste a direct YouTube URL or upload an audio file.'
+    });
+  }
+
   if (!query || query.length < 2) {
-    return res.json({ results: [] });
+    return res.json({ results: [], searchAvailable: true });
   }
 
   const cacheKey = query.toLowerCase();
@@ -493,10 +749,27 @@ app.get('/api/search', rateLimit(20, 60000), async (req, res) => {
     // Serve from cache if results are fresh (< 10 minutes old)
     if (Date.now() - hit.cachedAt < SEARCH_CACHE_TTL_MS) {
       res.setHeader('X-Cache', 'HIT');
-      return res.json({ results: hit.results });
+      return res.json({ results: hit.results, searchAvailable: true });
     }
     // Stale — evict and re-fetch
     searchCache.delete(cacheKey);
+  }
+
+  if (mode === 'cloud_safe' || apiKey) {
+    try {
+      const results = await searchViaYouTubeDataApi(query, apiKey);
+      if (results.length > 0) {
+        if (searchCache.size >= 100) {
+          const oldestKey = searchCache.keys().next().value;
+          searchCache.delete(oldestKey);
+        }
+        searchCache.set(cacheKey, { results, cachedAt: Date.now() });
+      }
+      return res.json({ results, searchAvailable: true });
+    } catch (err) {
+      console.warn(`[Search] YouTube Data API search failed for "${query}": ${err.message}`);
+      return res.json({ results: [], searchAvailable: true, error: 'Search temporarily unavailable.' });
+    }
   }
 
   try {
@@ -563,27 +836,29 @@ app.get('/api/search', rateLimit(20, 60000), async (req, res) => {
         searchCache.set(cacheKey, { results, cachedAt: Date.now() });
       }
 
-      if (!res.headersSent) res.json({ results });
+      if (!res.headersSent) res.json({ results, searchAvailable: true });
     });
 
     proc.on('error', err => {
       clearTimeout(killTimer);
       console.error(`[Search] yt-dlp spawn error for "${query}": ${err.message}`);
-      if (!res.headersSent) res.json({ results: [] });
+      if (!res.headersSent) res.json({ results: [], searchAvailable: true });
     });
   } catch (err) {
     console.error(`[Search] Unexpected error for "${query}":`, err.message);
-    if (!res.headersSent) res.json({ results: [] });
+    if (!res.headersSent) res.json({ results: [], searchAvailable: true });
   }
 });
 
-async function getVideoTitle(videoId) {
+async function getVideoTitle(videoId, { allowYtdlp = (getPlaybackMode() !== 'cloud_safe') } = {}) {
   if (titleCache.has(videoId)) {
     return titleCache.get(videoId);
   }
 
+  const fetchFn = getFetchFn();
+
   try {
-    const res = await fetch(`https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`, {
+    const res = await fetchFn(`https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`, {
       signal: AbortSignal.timeout(2500)
     });
     if (res.ok) {
@@ -595,6 +870,29 @@ async function getVideoTitle(videoId) {
       }
     }
   } catch (_) {}
+
+  const apiKey = (process.env.YOUTUBE_API_KEY || '').trim();
+  if (apiKey) {
+    try {
+      const res = await fetchFn(
+        `https://www.googleapis.com/youtube/v3/videos?part=snippet&id=${encodeURIComponent(videoId)}&key=${encodeURIComponent(apiKey)}`,
+        { signal: AbortSignal.timeout(3000) }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        const apiTitle = data?.items?.[0]?.snippet?.title;
+        if (apiTitle) {
+          titleCache.set(videoId, apiTitle);
+          saveTitleCache();
+          return apiTitle;
+        }
+      }
+    } catch (_) {}
+  }
+
+  if (!allowYtdlp) {
+    return videoId;
+  }
 
   const cookiesArgFile = fs.existsSync(COOKIES_FILE) ? COOKIES_FILE : null;
   return withTempCookiesCopy(cookiesArgFile, tempCookiesPath => new Promise(resolve => {
@@ -656,10 +954,80 @@ function setDownloaderOverrides(overrides = null) {
   return app.locals.downloader;
 }
 
+function setPlaybackMode(mode = null) {
+  if (!mode) {
+    delete app.locals.playbackMode;
+    return getPlaybackMode();
+  }
+  app.locals.playbackMode = mode;
+  return getPlaybackMode();
+}
+
 const ROOM_ID_VALIDATOR = /^[A-Z0-9]{4,10}$/;
 
-// ── YouTube download endpoint ─────────────────────────────────────────────────
+function resolveRequestUserName(req) {
+  const { userName: bodyUserName } = req.body || {};
+  let headerUserName = req.headers['x-user-name'];
+  if (headerUserName) {
+    try { headerUserName = decodeURIComponent(headerUserName); } catch (_) {}
+  }
+  return sanitizeUserName(bodyUserName || headerUserName, 'Host');
+}
+
+// ── Cloud-safe YouTube IFrame endpoint ────────────────────────────────────────
+async function handleAddYouTubeTrack(req, res) {
+  const roomId = (req.params.roomId || '').toUpperCase();
+  if (!ROOM_ID_VALIDATOR.test(roomId)) return res.status(400).json({ error: 'Invalid room ID' });
+
+  const room = rooms.get(roomId);
+  if (!room) return res.status(404).json({ error: 'Room not found' });
+
+  const userName = resolveRequestUserName(req);
+  const videoId = extractVideoId((req.body && req.body.url) || '');
+  if (!videoId) return res.status(400).json({ error: 'Invalid YouTube URL or Video ID' });
+
+  const thumbnail = `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`;
+  const downloader = app.locals.downloader || DEFAULT_DOWNLOADER;
+
+  let resolvedTitle = null;
+  try {
+    resolvedTitle = await downloader.getVideoTitle(videoId, { allowYtdlp: false });
+  } catch (err) {
+    console.warn(`[YouTube IFrame] Title lookup failed for ${videoId}: ${err.message}`);
+  }
+  const bodyTitle = (req.body && typeof req.body.title === 'string') ? req.body.title.trim().slice(0, 140) : '';
+  const trackName = (typeof resolvedTitle === 'string' && resolvedTitle.trim() && resolvedTitle !== videoId)
+    ? resolvedTitle.trim()
+    : (bodyTitle || videoId);
+
+  notifyTrackAdded(roomId, room, {
+    sourceType: 'youtube_iframe',
+    videoId,
+    audioFile: null,
+    trackName,
+    addedBy: userName,
+    thumbnail
+  });
+  console.log(`[Room ${roomId}] YouTube IFrame track added: ${trackName} (${videoId})`);
+
+  return res.json({
+    success: true,
+    mode: 'youtube_iframe',
+    sourceType: 'youtube_iframe',
+    videoId,
+    trackName,
+    thumbnail
+  });
+}
+
+app.post('/room/:roomId/youtube', handleAddYouTubeTrack);
+
+// ── YouTube download endpoint (cloud_safe delegates to YouTube IFrame) ────────
 app.post('/download/:roomId', async (req, res) => {
+  if (getPlaybackMode() === 'cloud_safe') {
+    return handleAddYouTubeTrack(req, res);
+  }
+
   const roomId = (req.params.roomId || '').toUpperCase();
   if (!ROOM_ID_VALIDATOR.test(roomId)) return res.status(400).json({ error: 'Invalid room ID' });
 
@@ -667,20 +1035,15 @@ app.post('/download/:roomId', async (req, res) => {
   if (!room) return res.status(404).json({ error: 'Room not found' });
   if (room.downloading) return res.status(409).json({ error: 'Already downloading' });
 
-  const { url, userName: bodyUserName } = req.body || {};
-  let headerUserName = req.headers['x-user-name'];
-  if (headerUserName) {
-    try { headerUserName = decodeURIComponent(headerUserName); } catch (_) {}
-  }
-  const userName = bodyUserName || headerUserName || 'Host';
+  const userName = resolveRequestUserName(req);
 
-  const videoId = extractVideoId(url || '');
+  const videoId = extractVideoId((req.body && req.body.url) || '');
   if (!videoId) return res.status(400).json({ error: 'Invalid YouTube URL or Video ID' });
 
   const thumbnail = `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`;
 
   // Respond immediately — progress comes via socket
-  res.json({ success: true, videoId, thumbnail });
+  res.json({ success: true, mode: 'audio_download', videoId, thumbnail });
 
   const downloader = app.locals.downloader || DEFAULT_DOWNLOADER;
 
@@ -697,7 +1060,14 @@ app.post('/download/:roomId', async (req, res) => {
         console.warn(`[Cache HIT] Title lookup failed for ${videoId}: ${titleErr.message}`);
       }
       const trackName = (typeof resolvedTitle === 'string' && resolvedTitle.trim()) ? resolvedTitle : videoId;
-      notifyTrackAdded(roomId, room, trackName, cachedFile, userName, thumbnail);
+      notifyTrackAdded(roomId, room, {
+        sourceType: 'upload',
+        videoId: null,
+        audioFile: cachedFile,
+        trackName,
+        addedBy: userName,
+        thumbnail
+      });
       return;
     }
 
@@ -711,7 +1081,14 @@ app.post('/download/:roomId', async (req, res) => {
 
     // Fetch clean title if yt-dlp didn't provide one
     const trackName = (typeof title === 'string' && title.trim() && title !== videoId) ? title : videoId;
-    notifyTrackAdded(roomId, room, trackName, finalPath, userName, thumbnail);
+    notifyTrackAdded(roomId, room, {
+      sourceType: 'upload',
+      videoId: null,
+      audioFile: finalPath,
+      trackName,
+      addedBy: userName,
+      thumbnail
+    });
     room.downloading = false;
     console.log(`[Room ${roomId}] Track loaded: ${trackName}`);
   } catch (err) {
@@ -814,12 +1191,28 @@ app.post('/upload/:roomId', (req, res) => {
 
     // Optimize large uploads for fast mobile downloading on slow networks
     compressAudioIfLarge(req.file.path).then(finalPath => {
-      notifyTrackAdded(roomId, room, trackName, finalPath, finalUserName);
+      notifyTrackAdded(roomId, room, {
+        sourceType: 'upload',
+        videoId: null,
+        audioFile: finalPath,
+        trackName,
+        addedBy: finalUserName,
+        thumbnail: null
+      });
+      enforceUploadsDiskCap();
       console.log(`[Room ${roomId}] File ready: ${trackName}`);
       res.json({ success: true, trackName });
     }).catch(compErr => {
       console.warn(`[Room ${roomId}] Compression fallback:`, compErr.message);
-      notifyTrackAdded(roomId, room, trackName, req.file.path, finalUserName);
+      notifyTrackAdded(roomId, room, {
+        sourceType: 'upload',
+        videoId: null,
+        audioFile: req.file.path,
+        trackName,
+        addedBy: finalUserName,
+        thumbnail: null
+      });
+      enforceUploadsDiskCap();
       res.json({ success: true, trackName });
     });
   });
@@ -832,11 +1225,18 @@ app.get('/audio/:roomId', (req, res) => {
   if (!room) return res.status(404).json({ error: 'Room not found' });
 
   let filePath = room.audioFile;
+  let targetTrack = null;
   if (req.query.idx !== undefined) {
     const idx = parseInt(req.query.idx, 10);
-    if (room.playlist[idx] && room.playlist[idx].audioFile && fs.existsSync(room.playlist[idx].audioFile)) {
-      filePath = room.playlist[idx].audioFile;
+    targetTrack = room.playlist[idx] || null;
+    if (targetTrack && resolveTrackSourceType(targetTrack) === 'youtube_iframe') {
+      return res.status(404).json({ error: 'No audio stream for YouTube IFrame track' });
     }
+    if (targetTrack && targetTrack.audioFile && fs.existsSync(targetTrack.audioFile)) {
+      filePath = targetTrack.audioFile;
+    }
+  } else if (room.sourceType === 'youtube_iframe') {
+    return res.status(404).json({ error: 'No audio stream for YouTube IFrame track' });
   }
 
   // If path is missing or doesn't exist on disk, attempt fallback resolution from CACHE
@@ -1180,9 +1580,12 @@ io.on('connection', socket => {
     const shouldAutoPlay = autoPlay !== false;
     const now = Date.now();
     const track = room.playlist[index];
+    const sourceType = resolveTrackSourceType(track);
 
     room.currentTrackIndex = index;
-    room.audioFile = track.audioFile;
+    room.sourceType = sourceType;
+    room.videoId = sourceType === 'youtube_iframe' ? (track.videoId || null) : null;
+    room.audioFile = sourceType === 'upload' ? (track.audioFile || null) : null;
     room.trackName = track.trackName;
     room.thumbnail = track.thumbnail || null;
     room.isPlaying = shouldAutoPlay;
@@ -1194,15 +1597,17 @@ io.on('connection', socket => {
     room.playAt = playAt;
 
     io.to(room.id).emit('track-loaded', {
+      sourceType: room.sourceType,
+      videoId: room.videoId,
       trackName: track.trackName,
       thumbnail: room.thumbnail,
-      audioUrl: getAudioUrl(room.id, room),
-      playlist: room.playlist,
+      audioUrl: sourceType === 'upload' ? getAudioUrl(room.id, room) : null,
+      playlist: sanitizePlaylist(room.playlist),
       currentTrackIndex: room.currentTrackIndex,
       autoPlay: shouldAutoPlay,
       playAt
     });
-    console.log(`[Room ${room.id}] Switched to track #${index}: ${track.trackName} (autoPlay: ${shouldAutoPlay})`);
+    console.log(`[Room ${room.id}] Switched to track #${index} (${sourceType}): ${track.trackName} (autoPlay: ${shouldAutoPlay})`);
   });
 
   // Transfer host privileges to another user in the room (Host only)
@@ -1247,13 +1652,15 @@ io.on('connection', socket => {
     const [removed] = room.playlist.splice(index, 1);
     console.log(`[Room ${room.id}] Host removed track #${index}: ${removed.trackName}`);
 
-    if (removed.audioFile?.startsWith(UPLOADS) && fs.existsSync(removed.audioFile)) {
+    if (resolveTrackSourceType(removed) === 'upload' && isInsideDir(removed.audioFile, UPLOADS) && fs.existsSync(removed.audioFile)) {
       const stillInPlaylist = room.playlist.some(t => t.audioFile === removed.audioFile);
       if (!stillInPlaylist) try { fs.unlinkSync(removed.audioFile); } catch (_) { }
     }
 
     if (room.playlist.length === 0) {
       room.currentTrackIndex = -1;
+      room.sourceType = null;
+      room.videoId = null;
       room.audioFile = null;
       room.trackName = null;
       room.thumbnail = null;
@@ -1267,8 +1674,11 @@ io.on('connection', socket => {
     if (index === room.currentTrackIndex) {
       const newIdx = Math.min(index, room.playlist.length - 1);
       const nextTrack = room.playlist[newIdx];
+      const nextSourceType = resolveTrackSourceType(nextTrack);
       room.currentTrackIndex = newIdx;
-      room.audioFile = nextTrack.audioFile;
+      room.sourceType = nextSourceType;
+      room.videoId = nextSourceType === 'youtube_iframe' ? (nextTrack.videoId || null) : null;
+      room.audioFile = nextSourceType === 'upload' ? (nextTrack.audioFile || null) : null;
       room.trackName = nextTrack.trackName;
       room.thumbnail = nextTrack.thumbnail || null;
       room.isPlaying = false;
@@ -1277,10 +1687,12 @@ io.on('connection', socket => {
       room.serverTimeAtUpdate = Date.now();
 
       io.to(room.id).emit('track-loaded', {
+        sourceType: room.sourceType,
+        videoId: room.videoId,
         trackName: nextTrack.trackName,
         thumbnail: room.thumbnail,
-        audioUrl: getAudioUrl(room.id, room),
-        playlist: room.playlist,
+        audioUrl: nextSourceType === 'upload' ? getAudioUrl(room.id, room) : null,
+        playlist: sanitizePlaylist(room.playlist),
         currentTrackIndex: room.currentTrackIndex
       });
     } else {
@@ -1288,7 +1700,7 @@ io.on('connection', socket => {
         room.currentTrackIndex--;
       }
       io.to(room.id).emit('playlist-updated', {
-        playlist: room.playlist,
+        playlist: sanitizePlaylist(room.playlist),
         currentTrackIndex: room.currentTrackIndex
       });
     }
@@ -1558,8 +1970,8 @@ trackInterval(() => {
       return;
     }
 
-    // Condition 3: Empty room (no playlist, no audio) older than 5 minutes
-    if (room.playlist.length === 0 && !room.audioFile && !room.downloading) {
+    // Condition 3: Empty room (no playlist, no audio, no YouTube video) older than 5 minutes
+    if (room.playlist.length === 0 && !room.audioFile && !room.videoId && !room.downloading) {
       if (room.createdAt && (now - room.createdAt) > EMPTY_ROOM_MAX_AGE) {
         const allOffline = [...room.users.values()].every(u => u.offline);
         if (allOffline) {
@@ -1596,7 +2008,9 @@ server.keepAliveTimeout = 65000;
 server.headersTimeout = 66000;
 
 function startServer(port = PORT, host = '0.0.0.0') {
-  defaultSyncCookiesFromEnv();
+  if (getPlaybackMode() !== 'cloud_safe') {
+    defaultSyncCookiesFromEnv();
+  }
   return new Promise((resolve, reject) => {
     const onError = err => {
       server.off('listening', onListening);
@@ -1692,6 +2106,11 @@ module.exports = {
   rooms,
   startServer,
   setDownloaderOverrides,
+  setPlaybackMode,
+  getPlaybackMode,
+  enforceUploadsDiskCap,
+  sanitizePlaylist,
+  parseIsoDuration,
   shutdown
 };
 

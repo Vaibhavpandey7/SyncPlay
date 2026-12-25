@@ -85,9 +85,10 @@
       </div>
 
       <p id="landing-error" class="error-msg hidden"></p>
+      <button id="btn-recreate-room" class="btn btn-primary btn-sm hidden" type="button">Recreate Room with YouTube Queue</button>
 
       <div class="features-row">
-        <div class="feature"><span class="feat-icon">▶</span> YouTube download</div>
+        <div class="feature"><span class="feat-icon">▶</span> YouTube sync</div>
         <div class="feature"><span class="feat-icon">📁</span> File upload</div>
         <div class="feature"><span class="feat-icon">⚡</span> Real-time sync</div>
         <div class="feature"><span class="feat-icon">👥</span> Up to 4 listeners</div>
@@ -159,6 +160,10 @@
             </div>
             <div id="yt-search-results" class="yt-search-results hidden"></div>
             <p id="yt-error" class="error-msg hidden"></p>
+            <div id="yt-error-actions" class="yt-error-actions hidden">
+              <button id="btn-yt-switch-upload" class="btn-recovery" type="button">Switch to Upload File</button>
+              <button id="btn-yt-skip-next" class="btn-recovery hidden" type="button">Skip to Next</button>
+            </div>
           </div>
 
           <!-- File upload tab content -->
@@ -198,6 +203,12 @@
         <div id="player-card" class="player-card hidden">
           <!-- Real-time floating reaction stage -->
           <div id="reaction-stage" class="reaction-stage" aria-hidden="true"></div>
+
+          <!-- Official YouTube IFrame Player API container (shown for youtube_iframe tracks) -->
+          <div id="yt-player-wrap" class="yt-player-wrap hidden">
+            <div id="yt-player-host"></div>
+            <div id="yt-guest-shield" class="yt-guest-shield" aria-hidden="true"></div>
+          </div>
 
           <div class="album-art" id="album-art-wrap">
             <img id="album-art-img" class="album-art-img hidden" alt="Song Artwork" />
@@ -294,8 +305,8 @@
   <div id="audio-unlock-banner" class="audio-unlock-banner hidden">
     <div class="unlock-icon">🔊</div>
     <div class="unlock-info">
-      <span class="unlock-title">Tap to enable audio</span>
-      <span class="unlock-sub">Your mobile browser requires a tap to start playing</span>
+      <span id="unlock-title" class="unlock-title">Tap to enable audio</span>
+      <span id="unlock-sub" class="unlock-sub">Your mobile browser requires a tap to start playing</span>
     </div>
     <button id="btn-unlock-audio" class="btn-unlock">Tap to Listen</button>
   </div>
@@ -319,6 +330,7 @@
 
   <!-- Scripts deferred so they don't block HTML parsing/rendering -->
   <script src="/socket.io/socket.io.js" defer></script>
+  <script src="playbackController.js" defer></script>
   <script src="app.js" defer></script>
 </body>
 </html>
